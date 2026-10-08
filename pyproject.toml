@@ -7,10 +7,10 @@ name = "padic-ml"
 dynamic = ["version"]
 description = "JAX library for differentiable training of p-adic neural networks"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-authors = [{name = "Padic ML Authors"}]
+authors = [{name = "Julian Salazar", email = "julsal@google.com"}]
 keywords = ["jax", "p-adic", "berkovich", "machine learning", "optimization"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -20,6 +20,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Mathematics",
 ]
 dependencies = [
+    "beartype",
     "jax",
     "jaxtyping",
     "sympy",
@@ -33,6 +34,7 @@ Repository = "https://github.com/google-deepmind/padic-ml"
 test = [
     "absl-py",
     "numpy",
+    "pytest",
 ]
 
 [tool.setuptools]

@@ -19,10 +19,17 @@ from __future__ import annotations
 import dataclasses
 import functools
 
+import beartype
 import jax
 import jax.numpy as jnp
 import jaxtyping as jt
 import sympy
+
+# Runtime check of jaxtyping annotations (dtype, shape and broadcasting) by
+# beartype. Defined here because every internal module will likely import
+# `_array`. `jt.jaxtyped` checks annotations only when given a typechecker; a
+# bare `@jt.jaxtyped` warns at import instead.
+typed = jt.jaxtyped(typechecker=beartype.beartype)
 
 
 @functools.cache
@@ -262,7 +269,6 @@ def array(
   )
 
 
-@jt.jaxtyped
 def asarray(
     x: jt.Shaped[PArray, '*N'] | IntOperand['*N'],
     *,
@@ -272,8 +278,17 @@ def asarray(
 
   Idempotent on PArray inputs, analogous to `jnp.asarray`.
 
+  Args:
+    x: A PArray, or an integer array-like (an int, list, NumPy or JAX array) to
+      use as the center.
+    p: Prime base p.
+
+  Returns:
+    `x` if it is a PArray, otherwise `array(x, p=p)`.
+
   Raises:
-    ValueError: If x is a PArray whose prime base differs from p.
+    ValueError: If x is a PArray whose prime base differs from p. For other
+      inputs, see `array`.
   """
   if isinstance(x, PArray):
     if x.p != p:

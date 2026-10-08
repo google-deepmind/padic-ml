@@ -14,6 +14,9 @@ again.
 
 ## Code reviews
 
+[AGENTS.md](AGENTS.md) describes the conventions every contributor should
+follow.
+
 All submissions, including submissions by project members, require review. We
 use GitHub pull requests for this purpose. Consult
 [GitHub Help](https://help.github.com/articles/about-pull-requests/) for more

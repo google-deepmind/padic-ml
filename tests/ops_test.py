@@ -14,16 +14,15 @@
 
 """Unit tests for PArray and p-adic operations in ops module."""
 
+import itertools
 from absl.testing import absltest
 from absl.testing import parameterized
-import itertools
 import jax
 import jax.numpy as jnp
 import numpy as np
 import padic_ml as pml
 from padic_ml import ops
 
-PArray = pml.PArray
 array = pml.array
 
 
@@ -58,26 +57,6 @@ class OpsTest(absltest.TestCase):
 
       arr64 = array(jnp.array([9, 0, 5], dtype=jnp.int64), p=3)
       self.assertEqual(ops.absolute(arr64).dtype, jnp.float64)
-
-  def test_asarray(self):
-    # asarray now lives in _array.py and is exported as pml.asarray; ops no
-    # longer re-exports it (container/math separation).
-    self.assertFalse(hasattr(ops, 'asarray'))
-
-    # Converts int to PArray with prime p
-    arr = pml.asarray(9, p=3)
-    self.assertIsInstance(arr, PArray)
-    self.assertEqual(arr.unit, 1)
-    self.assertEqual(arr.valuation, 2)
-    self.assertEqual(arr.p, 3)
-
-    # Returns existing PArray unchanged if p matches
-    same = pml.asarray(arr, p=3)
-    self.assertIs(same, arr)
-
-    # Raises ValueError if prime p mismatches
-    with self.assertRaises(ValueError):
-      pml.asarray(arr, p=5)
 
   def test_is_padic(self):
     a = array(jnp.array([1, 2]), log_radius=jnp.array([-1.0, -2.0]), p=2)

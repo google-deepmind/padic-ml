@@ -12,29 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Functional arithmetic operations for PArray (Berkovich disk algebra).
-
-Architecture and Conventions:
------------------------------
-1. Container + Functional Math Separation:
-   - `PArray` (defined in `_array.py`) is the Berkovich disk container.
-   - It delegates to the arithmetic logic here (the functional `ops.*` API).
-
-2. Type Enforcement via jaxtyping:
-   - `ops.*` functions are decorated with `@jt.jaxtyped` to enforce dtype
-     contracts and broadcasting rules (`*#N -> *N`) across operands.
-
-3. Subclass and Custom Type Construction Contract:
-   - Each arithmetic implementation explicitly constructs and returns a base
-     `PArray(unit=..., valuation=..., log_radius=..., p=...)`. That constructor
-     is canonical-only and keyword-only; it performs no validation, because JAX
-     calls it to rebuild the pytree on every transformation boundary.
-   - To build a PArray from a center, a radius, or a plain integer operand, use
-     `_array.array(...)` or `_array.asarray(...)` instead.
-   - Subclasses (e.g. `LegacyPArray`) override the relevant operator
-     methods, call `super()` or `ops.*` for the base container, and
-     explicitly construct their own class instance.
-"""
+"""Functional arithmetic operations for PArray (Berkovich disk algebra)."""
 
 import functools
 import math
@@ -46,9 +24,10 @@ from padic_ml import _array
 
 IntOperand = _array.IntOperand
 PArray = _array.PArray
+typed = _array.typed
 
 
-@jt.jaxtyped
+@typed
 def absolute(x: jt.Shaped[PArray, '*N']) -> jt.Float[jax.Array, '*N']:
   """Computes the p-adic norm |x|_p = p^{-v_p(x)} (0 if unit == 0)."""
   # log_radius already carries the float dtype matching the integer payload.
@@ -60,13 +39,13 @@ def absolute(x: jt.Shaped[PArray, '*N']) -> jt.Float[jax.Array, '*N']:
   )
 
 
-@jt.jaxtyped
+@typed
 def is_padic(x: jt.Shaped[PArray, '*N']) -> jt.Bool[jax.Array, '*N']:
   """Checks if the array is strictly p-adic (log_radius -inf)."""
   return jnp.isneginf(x.log_radius)
 
 
-@jt.jaxtyped
+@typed
 def add(
     a: jt.Shaped[PArray, '*#N'],
     b: jt.Shaped[PArray, '*#N'] | IntOperand['*#N'],
@@ -92,7 +71,7 @@ def add(
   return _array.array(a.center + b, log_radius=a.log_radius, p=a.p)
 
 
-@jt.jaxtyped
+@typed
 def mul(
     a: jt.Shaped[PArray, '*#N'],
     b: jt.Shaped[PArray, '*#N'] | IntOperand['*#N'],
@@ -123,13 +102,13 @@ def mul(
   )
 
 
-@jt.jaxtyped
+@typed
 def neg(a: jt.Shaped[PArray, '*N']) -> jt.Shaped[PArray, '*N']:
   """Negation on Berkovich disk."""
   return mul(a, -1)
 
 
-@jt.jaxtyped
+@typed
 def power(a: jt.Shaped[PArray, '*N'], exponent: int) -> jt.Shaped[PArray, '*N']:
   """Integer power on the Berkovich line via binomial expansion."""
 
@@ -160,7 +139,7 @@ def power(a: jt.Shaped[PArray, '*N'], exponent: int) -> jt.Shaped[PArray, '*N']:
   )
 
 
-@jt.jaxtyped
+@typed
 def sub(
     a: jt.Shaped[PArray, '*#N'],
     b: jt.Shaped[PArray, '*#N'] | IntOperand['*#N'],
@@ -195,7 +174,7 @@ def _max_valuation(p: int, dtype: jnp.dtype) -> int:
   return v
 
 
-@jt.jaxtyped
+@typed
 def decompose(
     x: IntOperand['*N'],
     p: int,
@@ -241,7 +220,7 @@ def decompose(
   return unit, valuation
 
 
-@jt.jaxtyped
+@typed
 def to_expansion(
     value: int | jt.Int[jt.Array, ''],
     p: int,

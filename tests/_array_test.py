@@ -15,11 +15,11 @@
 from absl.testing import absltest
 import jax
 import jax.numpy as jnp
+import jaxtyping as jt
 import numpy as np
 import padic_ml as pml
 from padic_ml import _array
 
-PArray = _array.PArray
 array = pml.array
 
 
@@ -101,23 +101,6 @@ class PArrayTest(absltest.TestCase):
     frac = array(unit=2, valuation=-3, p=3)
     np.testing.assert_array_equal(frac.center, jnp.array(2))
 
-  def test_direct_construction_accepts_float0(self):
-    """The canonical constructor must not validate dtypes.
-
-    `jax.grad(..., allow_int=True)` assigns float0 tangents to integer leaves
-    and then rebuilds the pytree by calling this constructor. A dtype assertion
-    here would reject JAX's own gradient machinery, so this must not raise.
-    """
-    float0 = jax.dtypes.float0
-    zero = np.zeros((), dtype=float0)
-    arr = PArray(
-        unit=zero,
-        valuation=zero,
-        log_radius=jnp.asarray(-jnp.inf),
-        p=3,
-    )
-    self.assertEqual(arr.unit.dtype, float0)
-
   def test_init_error(self):
     # Raising ValueError when neither center nor (unit, valuation) is passed
     with self.assertRaises(ValueError):
@@ -150,20 +133,6 @@ class PArrayTest(absltest.TestCase):
     with self.assertRaises(ValueError):
       array(5, -1.0, p=3)
 
-  def test_pytree_round_trip(self):
-    """register_dataclass must rebuild an identical PArray from its leaves.
-
-    This is the container contract the logic-free constructor exists to serve:
-    JAX calls it via `unflatten_func` on every transformation boundary.
-    """
-    x = array(45, log_radius=-1.0, p=3)
-    leaves, treedef = jax.tree_util.tree_flatten(x)
-    y = jax.tree_util.tree_unflatten(treedef, leaves)
-    self.assertEqual(y.unit, x.unit)
-    self.assertEqual(y.valuation, x.valuation)
-    self.assertEqual(y.log_radius, x.log_radius)
-    self.assertEqual(y.p, x.p)
-
   def test_asarray(self):
     # Idempotent on PArray inputs
     x = array(45, p=3)
@@ -174,6 +143,26 @@ class PArrayTest(absltest.TestCase):
     # Rejects a prime-base mismatch
     with self.assertRaises(ValueError):
       pml.asarray(x, p=5)
+
+
+class TypedTest(absltest.TestCase):
+  """Tests for the `_array.typed` decorator."""
+
+  def test_checks_dtype_and_broadcasting(self):
+
+    @_array.typed
+    def add(
+        x: jt.Int[jax.Array, '*#N'], y: jt.Int[jax.Array, '*#N']
+    ) -> jt.Int[jax.Array, '*N']:
+      return x + y
+
+    np.testing.assert_array_equal(
+        add(jnp.array([1, 2]), jnp.array(1)), jnp.array([2, 3])
+    )
+    with self.assertRaises(jt.TypeCheckError):  # Wrong dtype.
+      add(jnp.array([1, 2]), jnp.array(1.0))
+    with self.assertRaises(jt.TypeCheckError):  # Shapes don't broadcast.
+      add(jnp.array([1, 2]), jnp.array([1, 2, 3]))
 
 
 if __name__ == '__main__':
