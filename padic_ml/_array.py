@@ -147,7 +147,7 @@ class PArray:
   def __mul__(self, other: PArray | IntOperand['...']) -> PArray:
     from padic_ml import ops
 
-    return ops.mul(self, other)
+    return ops.multiply(self, other)
 
   def __rmul__(self, other: PArray | IntOperand['...']) -> PArray:
     return self.__mul__(other)
@@ -155,7 +155,7 @@ class PArray:
   def __neg__(self) -> PArray:
     from padic_ml import ops
 
-    return ops.neg(self)
+    return ops.negative(self)
 
   def __pow__(self, power: int) -> PArray:
     from padic_ml import ops
@@ -165,17 +165,7 @@ class PArray:
   def __sub__(self, other: PArray | IntOperand['...']) -> PArray:
     from padic_ml import ops
 
-    return ops.sub(self, other)
-
-  def abs(self) -> jax.Array:
-    from padic_ml import ops
-
-    return ops.absolute(self)
-
-  def is_padic(self) -> jax.Array:
-    from padic_ml import ops
-
-    return ops.is_padic(self)
+    return ops.subtract(self, other)
 
   # pylint: enable=g-import-not-at-top
 

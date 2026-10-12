@@ -18,10 +18,7 @@ import jax
 import jax.numpy as jnp
 import jaxtyping as jt
 import numpy as np
-import padic_ml as pml
 from padic_ml import _array
-
-array = pml.array
 
 # Integer dtypes available in this run, as in JAX's own test suite: int64 only
 # under JAX_ENABLE_X64=1. The widest is the default; the narrower ones check
@@ -38,15 +35,15 @@ class PArrayTest(parameterized.TestCase):
 
   @parameterized.parameters(*INT_DTYPES)
   def test_log_radius_dtype_ignores_unit_dtype(self, dtype):
-    x = array(jnp.array([1, 2], dtype=dtype), p=3)
+    x = _array.array(jnp.array([1, 2], dtype=dtype), p=3)
     self.assertEqual(x.dtype, jnp.dtype(dtype))
     self.assertEqual(x.log_radius.dtype, _array._LOG_RADIUS_DTYPE)
-    disk = array(jnp.array([1, 2], dtype=dtype), log_radius=-2.0, p=3)
+    disk = _array.array(jnp.array([1, 2], dtype=dtype), log_radius=-2.0, p=3)
     self.assertEqual(disk.log_radius.dtype, _array._LOG_RADIUS_DTYPE)
 
   def test_init(self):
     # Default log_radius is -inf
-    arr = array(jnp.array([1, 2]), p=3)
+    arr = _array.array(jnp.array([1, 2]), p=3)
     np.testing.assert_array_equal(arr.center, jnp.array([1, 2]))
     np.testing.assert_array_equal(
         arr.log_radius, jnp.array([-jnp.inf, -jnp.inf])
@@ -54,57 +51,57 @@ class PArrayTest(parameterized.TestCase):
     self.assertEqual(arr.p, 3)
 
     # Casts inputs to array
-    arr = array([1, 2], p=2)
+    arr = _array.array([1, 2], p=2)
     self.assertIsInstance(arr.center, jax.Array)
     np.testing.assert_array_equal(arr.center, jnp.array([1, 2]))
 
     # Broadcasts radius inputs (r=4.0 at p=2 -> log_radius=2.0)
-    arr = array(jnp.array([1, 2]), 4.0, p=2)
+    arr = _array.array([1, 2], 4.0, p=2)
     self.assertIsInstance(arr.log_radius, jax.Array)
     np.testing.assert_allclose(arr.log_radius, jnp.array([2.0, 2.0]))
 
     # Radius 0.0 converts to log_radius -inf
-    arr_zero_rad = array(jnp.array([1, 2]), 0.0, p=2)
+    arr_zero_rad = _array.array([1, 2], 0.0, p=2)
     np.testing.assert_array_equal(
         arr_zero_rad.log_radius, jnp.array([-jnp.inf, -jnp.inf])
     )
 
     # Keyword log_radius input
-    arr_log = array(jnp.array([1, 2]), log_radius=1.0, p=2)
+    arr_log = _array.array([1, 2], log_radius=1.0, p=2)
     np.testing.assert_array_equal(arr_log.log_radius, jnp.array([1.0, 1.0]))
 
   def test_construction_and_properties(self):
-    x = array(jnp.array([1, 2, 3], dtype=jnp.int32), p=5)
+    x = _array.array(jnp.array([1, 2, 3], dtype=jnp.int32), p=5)
     self.assertEqual(x.shape, (3,))
     self.assertEqual(x.dtype, jnp.dtype(jnp.int32))
     self.assertEqual(x.p, 5)
 
   def test_unit_valuation_init(self):
     # Eager canonicalization of integer centers
-    arr = array(45, p=3)
+    arr = _array.array(45, p=3)
     np.testing.assert_array_equal(arr.unit, jnp.array(5))
     np.testing.assert_array_equal(arr.valuation, jnp.array(2))
     np.testing.assert_array_equal(arr.center, jnp.array(45))
 
     # Exact zero center (u=0, v=0)
-    zero = array(0, p=3)
+    zero = _array.array(0, p=3)
     np.testing.assert_array_equal(zero.unit, jnp.array(0))
     np.testing.assert_array_equal(zero.valuation, jnp.array(0))
     np.testing.assert_array_equal(zero.center, jnp.array(0))
 
     # Negative integer center
-    neg_arr = array(-12, p=3)
+    neg_arr = _array.array(-12, p=3)
     np.testing.assert_array_equal(neg_arr.unit, jnp.array(-4))
     np.testing.assert_array_equal(neg_arr.valuation, jnp.array(1))
     np.testing.assert_array_equal(neg_arr.center, jnp.array(-12))
 
     # Pre-decomposed unit/valuation (Z[1/p] representation)
-    frac = array(unit=2, valuation=-3, p=3)
+    frac = _array.array(unit=2, valuation=-3, p=3)
     np.testing.assert_array_equal(frac.unit, jnp.array(2))
     np.testing.assert_array_equal(frac.valuation, jnp.array(-3))
 
     # Pre-decomposed with log-radius
-    disk = array(unit=5, valuation=2, log_radius=-1.0, p=3)
+    disk = _array.array(unit=5, valuation=2, log_radius=-1.0, p=3)
     np.testing.assert_array_equal(disk.center, jnp.array(45))
     np.testing.assert_array_equal(disk.log_radius, jnp.array(-1.0))
 
@@ -116,51 +113,51 @@ class PArrayTest(parameterized.TestCase):
     so the documented precondition stays honest rather than drifting silently;
     exact work must use (unit, valuation).
     """
-    frac = array(unit=2, valuation=-3, p=3)
+    frac = _array.array(unit=2, valuation=-3, p=3)
     np.testing.assert_array_equal(frac.center, jnp.array(2))
 
   def test_init_error(self):
     # Raising ValueError when neither center nor (unit, valuation) is passed
     with self.assertRaises(ValueError):
-      array(p=3)
+      _array.array(p=3)
     # Raising ValueError when only unit is passed
     with self.assertRaises(ValueError):
-      array(unit=5, p=3)
+      _array.array(unit=5, p=3)
     # Raising ValueError when only valuation is passed
     with self.assertRaises(ValueError):
-      array(valuation=2, p=3)
+      _array.array(valuation=2, p=3)
     # Raising ValueError when not prime
     with self.assertRaises(ValueError):
-      array(5, p=1)
+      _array.array(5, p=1)
     with self.assertRaises(ValueError):
-      array(5, p=4)
+      _array.array(5, p=4)
     with self.assertRaises(ValueError):
-      array(5, p=9)
+      _array.array(5, p=9)
     # Raising ValueError when center is not integer dtype
     with self.assertRaises(ValueError):
-      array(1.5, p=3)
+      _array.array(1.5, p=3)
     # Raising ValueError when unit or valuation is not integer dtype
     with self.assertRaises(ValueError):
-      array(unit=1.5, valuation=2, p=3)
+      _array.array(unit=1.5, valuation=2, p=3)
     with self.assertRaises(ValueError):
-      array(unit=1, valuation=2.5, p=3)
+      _array.array(unit=1, valuation=2.5, p=3)
     # Raising ValueError when both radius and log_radius are specified
     with self.assertRaises(ValueError):
-      array(5, 1.0, log_radius=0.0, p=3)
+      _array.array(5, 1.0, log_radius=0.0, p=3)
     # Raising ValueError when radius is negative
     with self.assertRaises(ValueError):
-      array(5, -1.0, p=3)
+      _array.array(5, -1.0, p=3)
 
   def test_asarray(self):
     # Idempotent on PArray inputs
-    x = array(45, p=3)
-    self.assertIs(pml.asarray(x, p=3), x)
+    x = _array.array(45, p=3)
+    self.assertIs(_array.asarray(x, p=3), x)
     # Converts integer operands
-    converted = pml.asarray(45, p=3)
+    converted = _array.asarray(45, p=3)
     np.testing.assert_array_equal(converted.unit, jnp.array(5))
     # Rejects a prime-base mismatch
     with self.assertRaises(ValueError):
-      pml.asarray(x, p=5)
+      _array.asarray(x, p=5)
 
 
 class TypedTest(absltest.TestCase):

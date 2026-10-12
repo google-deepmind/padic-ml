@@ -18,10 +18,12 @@ Precision Convention:
 
 Instantiation:
 
-- Build PArrays with `array` and `asarray`, as with `jnp.array` and
-  `jnp.asarray`. Call `PArray(...)` directly only with fields that are already
-  canonical: JAX calls the constructor on every pytree rebuild, so it does no
-  validation.
+- Build PArrays with `pml.array` and `pml.asarray` (`_array.array` and
+  `_array.asarray` inside core modules), as with `jnp.array` and `jnp.asarray`.
+  Pass Python scalars or sequences directly unless an explicit `dtype` or
+  `jax.Array` input is needed. Call `PArray(...)` directly only with fields that
+  are already canonical: JAX calls the constructor on every pytree rebuild, so
+  it does no validation.
 
 Modules:
 
@@ -29,6 +31,10 @@ Modules:
   them. These functions return a base `PArray`, even when given a subclass. To
   return a subclass instead, override the operator and build the subclass from
   the `ops` result.
+- Internal modules import sibling modules (`from padic_ml import _array`), never
+  top-level `padic_ml`. Each `<module>_test.py` imports `from padic_ml import
+  <module>` for the module under test and `import padic_ml as pml` for public
+  helpers, without module-level function aliases (`array = pml.array`).
 
 Type Checking:
 

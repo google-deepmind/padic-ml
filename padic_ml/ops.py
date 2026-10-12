@@ -40,7 +40,7 @@ def absolute(x: jt.Shaped[PArray, '*N']) -> jt.Float[jax.Array, '*N']:
 
 
 @typed
-def is_padic(x: jt.Shaped[PArray, '*N']) -> jt.Bool[jax.Array, '*N']:
+def ispadic(x: jt.Shaped[PArray, '*N']) -> jt.Bool[jax.Array, '*N']:
   """Checks if the array is strictly p-adic (log_radius -inf)."""
   return jnp.isneginf(x.log_radius)
 
@@ -58,9 +58,9 @@ def add(
           f'Addition between PArrays with different primes {a.p} and {b.p} is'
           ' not supported.'
       )
-    if is_padic(b):
+    if ispadic(b):
       return add(a, b.center)
-    elif is_padic(a):
+    elif ispadic(a):
       return add(b, a.center)
     else:
       raise NotImplementedError(
@@ -72,7 +72,7 @@ def add(
 
 
 @typed
-def mul(
+def multiply(
     a: jt.Shaped[PArray, '*#N'],
     b: jt.Shaped[PArray, '*#N'] | IntOperand['*#N'],
 ) -> jt.Shaped[PArray, '*N']:
@@ -103,9 +103,9 @@ def mul(
 
 
 @typed
-def neg(a: jt.Shaped[PArray, '*N']) -> jt.Shaped[PArray, '*N']:
+def negative(a: jt.Shaped[PArray, '*N']) -> jt.Shaped[PArray, '*N']:
   """Negation on Berkovich disk."""
-  return mul(a, -1)
+  return multiply(a, -1)
 
 
 @typed
@@ -140,7 +140,7 @@ def power(a: jt.Shaped[PArray, '*N'], exponent: int) -> jt.Shaped[PArray, '*N']:
 
 
 @typed
-def sub(
+def subtract(
     a: jt.Shaped[PArray, '*#N'],
     b: jt.Shaped[PArray, '*#N'] | IntOperand['*#N'],
 ) -> jt.Shaped[PArray, '*N']:

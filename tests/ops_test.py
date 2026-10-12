@@ -24,50 +24,42 @@ import padic_ml as pml
 from padic_ml import _array
 from padic_ml import ops
 
-array = pml.array
-
 
 class OpsTest(absltest.TestCase):
   """Tests for PArray dataclass and p-adic operations."""
 
   def test_absolute(self):
     # |9|_3 = 3^{-2} = 1/9
-    nine = array(jnp.array(9), p=3)
-    self.assertAlmostEqual(nine.abs(), 1.0 / 9.0)
+    nine = pml.array(9, p=3)
     self.assertAlmostEqual(ops.absolute(nine), 1.0 / 9.0)
 
     # |5|_3 = 3^{-0} = 1
-    five = array(jnp.array(5), p=3)
-    self.assertAlmostEqual(five.abs(), 1.0)
+    five = pml.array(5, p=3)
     self.assertAlmostEqual(ops.absolute(five), 1.0)
 
     # |0|_3 = 0.0
-    zero = array(jnp.array(0), p=3)
-    self.assertAlmostEqual(zero.abs(), 0.0)
+    zero = pml.array(0, p=3)
     self.assertAlmostEqual(ops.absolute(zero), 0.0)
 
   def test_absolute_dtype_ignores_unit_dtype(self):
     for dtype in INT_DTYPES:
-      x = array(jnp.array([9, 0, 5], dtype=dtype), p=3)
+      x = pml.array(jnp.array([9, 0, 5], dtype=dtype), p=3)
       self.assertEqual(ops.absolute(x).dtype, _array._LOG_RADIUS_DTYPE)
 
-  def test_is_padic(self):
-    a = array(jnp.array([1, 2]), log_radius=jnp.array([-1.0, -2.0]), p=2)
-    np.testing.assert_array_equal(a.is_padic(), jnp.array([False, False]))
-    np.testing.assert_array_equal(ops.is_padic(a), jnp.array([False, False]))
+  def test_ispadic(self):
+    a = pml.array([1, 2], log_radius=[-1.0, -2.0], p=2)
+    np.testing.assert_array_equal(ops.ispadic(a), jnp.array([False, False]))
 
-    b = array(jnp.array([1, 2]), log_radius=jnp.array([3.0, -jnp.inf]), p=3)
-    np.testing.assert_array_equal(b.is_padic(), jnp.array([False, True]))
-    np.testing.assert_array_equal(ops.is_padic(b), jnp.array([False, True]))
+    b = pml.array([1, 2], log_radius=[3.0, -jnp.inf], p=3)
+    np.testing.assert_array_equal(ops.ispadic(b), jnp.array([False, True]))
 
-    # Default log_radius is -inf, so is_padic is True.
-    c = array(jnp.array([1, 2]), p=3)
-    np.testing.assert_array_equal(c.is_padic(), jnp.array(True))
-    np.testing.assert_array_equal(ops.is_padic(c), jnp.array(True))
+    # Default log_radius is -inf, so ispadic is True.
+    c = pml.array([1, 2], p=3)
+    np.testing.assert_array_equal(ops.ispadic(c), jnp.array(True))
 
   def test_add(self):
     # Scalar translation: center translated, log_radius unchanged
-    a = array(5, log_radius=-2.0, p=3)
+    a = pml.array(5, log_radius=-2.0, p=3)
     res_scalar = a + 4
     self.assertEqual(res_scalar.unit, 1)
     self.assertEqual(res_scalar.valuation, 2)
@@ -85,14 +77,14 @@ class OpsTest(absltest.TestCase):
     self.assertEqual(res_left.log_radius, -2.0)
 
     # Point + Disk translation:
-    b = array(3, log_radius=-jnp.inf, p=3)
+    b = pml.array(3, log_radius=-jnp.inf, p=3)
     res_point = a + b
     self.assertEqual(res_point.unit, 8)
     self.assertEqual(res_point.valuation, 0)
     self.assertEqual(res_point.log_radius, -2.0)
 
     # Two positive radii disks should raise NotImplementedError:
-    c = array(3, log_radius=-1.0, p=3)
+    c = pml.array(3, log_radius=-1.0, p=3)
     with self.assertRaises(NotImplementedError):
       _ = a + c
     with self.assertRaises(NotImplementedError):
@@ -100,18 +92,18 @@ class OpsTest(absltest.TestCase):
 
   def test_commutativity(self):
     """Addition is commutative: a+b == b+a in unit, valuation, and log_radius."""
-    a = array(5, log_radius=-2.0, p=3)
-    b = array(3, log_radius=-jnp.inf, p=3)
+    a = pml.array(5, log_radius=-2.0, p=3)
+    b = pml.array(3, log_radius=-jnp.inf, p=3)
     ab = a + b
     ba = b + a
     np.testing.assert_allclose(ab.log_radius, ba.log_radius)
     np.testing.assert_allclose(ab.unit, ba.unit)
     np.testing.assert_allclose(ab.valuation, ba.valuation)
 
-  def test_mul_cross_terms(self):
-    """Verify that mul accounts for cross terms in radius."""
-    x = array(1, log_radius=-2.0, p=3)
-    y = array(1, log_radius=-3.0, p=3)
+  def test_multiply_cross_terms(self):
+    """Verify that multiply accounts for cross terms in radius."""
+    x = pml.array(1, log_radius=-2.0, p=3)
+    y = pml.array(1, log_radius=-3.0, p=3)
     f = x * y
     # max(v_1*(-1)+rho_2, v_2*(-1)+rho_1, rho_1 +rho_2) = max(-3,-2,-5) = -2.0
     self.assertAlmostEqual(f.log_radius, -2.0)
@@ -130,8 +122,8 @@ class OpsTest(absltest.TestCase):
     self.assertAlmostEqual(f_scalar_left.log_radius, -4.0)
 
     # Pre-decomposed Z[1/p] multiplication
-    frac_a = array(unit=2, valuation=-3, p=3)  # 2/27
-    frac_b = array(unit=5, valuation=2, p=3)  # 45
+    frac_a = pml.array(unit=2, valuation=-3, p=3)  # 2/27
+    frac_b = pml.array(unit=5, valuation=2, p=3)  # 45
     prod = frac_a * frac_b
     self.assertEqual(prod.unit, 10)
     self.assertEqual(prod.valuation, -1)
@@ -140,7 +132,7 @@ class OpsTest(absltest.TestCase):
   def test_power(self):
     """Verify that pow accounts for cross terms in radius."""
     # c=1, rho=-2.0
-    x = array(1, log_radius=-2.0, p=3)
+    x = pml.array(1, log_radius=-2.0, p=3)
     f = x**2
     # Correct radius: max(log|2c| + rho, 2*rho) = max(0 - 2, -4) = -2.0
     self.assertAlmostEqual(f.log_radius, -2.0)
@@ -148,7 +140,7 @@ class OpsTest(absltest.TestCase):
     self.assertEqual(f.valuation, 0)
 
     # Power with non-trivial unit and valuation: 45 = 5 * 3^2
-    a = array(45, log_radius=-1.0, p=3)
+    a = pml.array(45, log_radius=-1.0, p=3)
     a2 = a**2
     self.assertEqual(a2.unit, 25)
     self.assertEqual(a2.valuation, 4)
@@ -159,8 +151,8 @@ class OpsTest(absltest.TestCase):
 
   def test_zero_edge_cases(self):
     """Verify operations involving exact zeros (u=0, v=0)."""
-    zero = array(0, p=3)
-    five = array(5, p=3)
+    zero = pml.array(0, p=3)
+    five = pml.array(5, p=3)
 
     # Zero * Non-zero PArray
     mul_zero = zero * five
@@ -188,48 +180,48 @@ class OpsTest(absltest.TestCase):
     """Verify p-adic cancellation dynamics in addition and multiplication."""
     # --- Addition Cancellation (valuation jumps) ---
     # 1 + 2 = 3 at p=3: valuation jumps from 0 to 1
-    a = array(1, p=3)
-    b = array(2, p=3)
+    a = pml.array(1, p=3)
+    b = pml.array(2, p=3)
     sum_ab = a + b
     self.assertEqual(sum_ab.unit, 1)
     self.assertEqual(sum_ab.valuation, 1)
 
     # 5 + 4 = 9 = 1 * 3^2 at p=3: valuation jumps from 0 to 2
-    c = array(5, p=3)
-    d = array(4, p=3)
+    c = pml.array(5, p=3)
+    d = pml.array(4, p=3)
     sum_cd = c + d
     self.assertEqual(sum_cd.unit, 1)
     self.assertEqual(sum_cd.valuation, 2)
 
     # Complete cancellation to exact 0: 5 + (-5) = 0
-    neg_c = array(-5, p=3)
+    neg_c = pml.array(-5, p=3)
     sum_zero = c + neg_c
     self.assertEqual(sum_zero.unit, 0)
     self.assertEqual(sum_zero.valuation, 0)
 
     # --- Multiplication: Euclid's lemma guarantees NO cancellation ---
     # (4 * 3^1) * (5 * 3^2) = 20 * 3^3 = 540
-    m1 = array(12, p=3)  # u=4, v=1
-    m2 = array(45, p=3)  # u=5, v=2
+    m1 = pml.array(12, p=3)  # u=4, v=1
+    m2 = pml.array(45, p=3)  # u=5, v=2
     prod = m1 * m2  # u=20, v=3
     self.assertEqual(prod.unit, 20)
     self.assertEqual(prod.valuation, 3)
 
-  def test_neg_and_sub(self):
-    a = array(5, log_radius=-2.0, p=3)
+  def test_negative_and_subtract(self):
+    a = pml.array(5, log_radius=-2.0, p=3)
     neg_a = -a
     self.assertEqual(neg_a.unit, -5)
     self.assertEqual(neg_a.valuation, 0)
     self.assertEqual(neg_a.log_radius, -2.0)
-    self.assertEqual(ops.neg(a).unit, -5)
-    self.assertEqual(ops.neg(a).valuation, 0)
+    self.assertEqual(ops.negative(a).unit, -5)
+    self.assertEqual(ops.negative(a).valuation, 0)
 
     diff = a - 2
     self.assertEqual(diff.unit, 1)
     self.assertEqual(diff.valuation, 1)
     self.assertEqual(diff.log_radius, -2.0)
 
-    diff_fn = ops.sub(a, 2)
+    diff_fn = ops.subtract(a, 2)
     self.assertEqual(diff_fn.unit, 1)
     self.assertEqual(diff_fn.valuation, 1)
     self.assertEqual(diff_fn.log_radius, -2.0)
@@ -333,7 +325,7 @@ class DecomposeTest(parameterized.TestCase):
   def test_public_constructor_and_absolute_value(self, dtype, p):
     """`pml.array(info.min)` stores its decomposition and keeps `log_radius`.
 
-    `abs()` reads the valuation back as p**-v.
+    `ops.absolute` reads the valuation back as p**-v.
     """
     info = np.iinfo(dtype)
     value = jnp.asarray(info.min, dtype=dtype)
@@ -342,7 +334,7 @@ class DecomposeTest(parameterized.TestCase):
     self.assertEqual(int(result.unit), expected_u)
     self.assertEqual(int(result.valuation), expected_v)
     self.assertEqual(int(result.center), int(value))
-    np.testing.assert_allclose(result.abs(), float(p) ** -expected_v)
+    np.testing.assert_allclose(ops.absolute(result), float(p) ** -expected_v)
     self.assertEqual(float(result.log_radius), -2.0)
 
   @parameterized.product(dtype=INT_DTYPES, p=(2, 3))
@@ -384,19 +376,19 @@ class DecomposeTest(parameterized.TestCase):
     np.testing.assert_array_equal(unit[values != 0] % p != 0, True)
 
 
-# Every public op, with a case for each static branch. `add` and `sub` between
-# two PArrays branch in Python on `is_padic`, which fails for arrays of more
-# than one element and under tracing, so they are listed with integer operands
-# only.
+# Every public op, with a case for each static branch. `add` and `subtract`
+# between two PArrays branch in Python on `ispadic`, which fails for arrays of
+# more than one element and under tracing, so they are listed with integer
+# operands only.
 _OP_CASES = (
     ('array', lambda x: pml.array(x.center, log_radius=x.log_radius, p=x.p)),
     ('absolute', ops.absolute),
-    ('is_padic', ops.is_padic),
+    ('ispadic', ops.ispadic),
     ('add_int', lambda x: x + 4),
-    ('sub_int', lambda x: x - 2),
-    ('mul', lambda x: x * x),
-    ('mul_int', lambda x: x * -1),
-    ('neg', lambda x: -x),
+    ('subtract_int', lambda x: x - 2),
+    ('multiply', lambda x: x * x),
+    ('multiply_int', lambda x: x * -1),
+    ('negative', lambda x: -x),
     ('power_2', lambda x: x**2),
     ('power_3', lambda x: x**3),
     ('decompose', lambda x: ops.decompose(x.center, x.p)),
@@ -435,19 +427,19 @@ class BitwidthTest(parameterized.TestCase):
   These run under `jax.enable_x64(True)` on purpose: in the default x32 mode
   float64 is unreachable, so the assertion would hold vacuously.
 
-  `neg` and `sub` are omitted because they are defined as `mul(a, -1)` and
-  `add(a, -b)`, so they are covered transitively. `is_padic` returns bool and
-  `to_expansion` is pure Python.
+  `negative` and `subtract` are omitted because they are defined as
+  `multiply(a, -1)` and `add(a, -b)`, so they are covered transitively.
+  `ispadic` returns bool and `to_expansion` is pure Python.
   """
 
   @parameterized.named_parameters(
       ('absolute', ops.absolute),
-      ('mul', lambda x: ops.mul(x, x)),
+      ('multiply', lambda x: ops.multiply(x, x)),
       ('power', lambda x: ops.power(x, 3)),
   )
   def test_no_64bit_intermediates(self, op_fn):
     with jax.enable_x64(True):
-      arr32 = array(jnp.array([9, 0, 5], dtype=jnp.int32), p=3)
+      arr32 = pml.array(jnp.array([9, 0, 5], dtype=jnp.int32), p=3)
       jaxpr = jax.make_jaxpr(op_fn)(arr32)
       eqn_vars = itertools.chain.from_iterable(
           (*eqn.invars, *eqn.outvars) for eqn in jaxpr.jaxpr.eqns
