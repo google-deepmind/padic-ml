@@ -7,6 +7,14 @@ Precision Convention:
   NumPy scalars). Never hardcode a dtype, including `float`, `int`,
   `jnp.float_`, and `jnp.int_` declarations, which may resolve to 64-bit
   internally and override an explicit 32-bit input.
+  - Exception: `log_radius`, and so `absolute`, is float32 for every unit
+    dtype, even under `jax_enable_x64`. The reason is at `_LOG_RADIUS_DTYPE`
+    in `_array.py`.
+- Tests run twice, by default and with `JAX_ENABLE_X64=1` (see
+  `CONTRIBUTING.md`). Parameterize precision-sensitive tests over explicit
+  dtypes rather than toggling `jax.enable_x64` inside a test. Enter
+  `jax.enable_x64(True)` explicitly only in a test about 64-bit availability,
+  where the default mode would make the assertion vacuous.
 
 Instantiation:
 

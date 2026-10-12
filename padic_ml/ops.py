@@ -30,7 +30,7 @@ typed = _array.typed
 @typed
 def absolute(x: jt.Shaped[PArray, '*N']) -> jt.Float[jax.Array, '*N']:
   """Computes the p-adic norm |x|_p = p^{-v_p(x)} (0 if unit == 0)."""
-  # log_radius already carries the float dtype matching the integer payload.
+  # The result takes the float dtype of log_radius.
   float_dtype = x.log_radius.dtype
   return jnp.where(
       x.unit == 0,
@@ -157,18 +157,19 @@ def sub(
 def _max_valuation(p: int, dtype: jnp.dtype) -> int:
   """Maximum p-adic valuation representable by an integer dtype.
 
-  Computes the bound from the largest representable magnitude, including
-  the signed minimum, using integer arithmetic to avoid rounding errors.
+  The bound is set by the largest magnitude in range, which for a signed
+  dtype is its minimum: -2**31 fits in int32 but 2**31 does not.
 
   Args:
     p: Prime base.
     dtype: Integer dtype whose range bounds the valuation.
 
   Returns:
-    The largest v such that p^v fits within either endpoint's magnitude.
+    The largest v such that p**v or -p**v is representable in `dtype`.
   """
   limits = jnp.iinfo(dtype)
   v, n = 0, max(abs(limits.min), limits.max)
+  # Integer division rather than math.log, which can round past a power of p.
   while n >= p:
     n //= p
     v += 1

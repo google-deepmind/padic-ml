@@ -22,6 +22,17 @@ use GitHub pull requests for this purpose. Consult
 [GitHub Help](https://help.github.com/articles/about-pull-requests/) for more
 information on using pull requests.
 
+## Running the tests
+
+Install the test dependencies and run the suite under both 32-bit (default) and
+64-bit JAX precision:
+
+```sh
+pip install -e ".[test]"
+pytest tests
+JAX_ENABLE_X64=1 pytest tests
+```
+
 ## Generative AI Contributions
 
 All submissions to Google Open Source projects need to follow Google’s

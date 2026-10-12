@@ -21,6 +21,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import padic_ml as pml
+from padic_ml import _array
 from padic_ml import ops
 
 array = pml.array
@@ -45,18 +46,10 @@ class OpsTest(absltest.TestCase):
     self.assertAlmostEqual(zero.abs(), 0.0)
     self.assertAlmostEqual(ops.absolute(zero), 0.0)
 
-  def test_absolute_dtype_x64(self):
-    """|x|_p preserves the input bitwidth instead of upcasting to float64.
-
-    Deliberately runs under `jax.enable_x64(True)`: in JAX's default x32 mode
-    float64 is unreachable, so asserting a float32 result would be vacuous.
-    """
-    with jax.enable_x64(True):
-      arr32 = array(jnp.array([9, 0, 5], dtype=jnp.int32), p=3)
-      self.assertEqual(ops.absolute(arr32).dtype, jnp.float32)
-
-      arr64 = array(jnp.array([9, 0, 5], dtype=jnp.int64), p=3)
-      self.assertEqual(ops.absolute(arr64).dtype, jnp.float64)
+  def test_absolute_dtype_ignores_unit_dtype(self):
+    for dtype in INT_DTYPES:
+      x = array(jnp.array([9, 0, 5], dtype=dtype), p=3)
+      self.assertEqual(ops.absolute(x).dtype, _array._LOG_RADIUS_DTYPE)
 
   def test_is_padic(self):
     a = array(jnp.array([1, 2]), log_radius=jnp.array([-1.0, -2.0]), p=2)
@@ -246,129 +239,27 @@ class OpsTest(absltest.TestCase):
     self.assertEqual(exp, '...0112')
 
 
-_INTERIOR_VALUES = (-81, -27, -8, -1, 0, 1, 8, 27, 81)
-
-# Offline-computed (unit, valuation) pairs for _INTERIOR_VALUES per prime.
-_EXPECTED_INTERIOR_DECOMPOSITIONS = {
-    2: (
-        (-81, -27, -1, -1, 0, 1, 1, 27, 81),
-        (0, 0, 3, 0, 0, 0, 3, 0, 0),
-    ),
-    3: (
-        (-1, -1, -8, -1, 0, 1, 8, 1, 1),
-        (4, 3, 0, 0, 0, 0, 0, 3, 4),
-    ),
-    5: (_INTERIOR_VALUES, (0,) * 9),
-    7: (_INTERIOR_VALUES, (0,) * 9),
-}
-
-# Offline-computed (unit, valuation) pairs for
-# (info.min, info.min + 1, info.min + 2, info.min // 2, info.max - 1, info.max)
-# keyed by (bitwidth, p).
-_EXPECTED_ENDPOINT_DECOMPOSITIONS = {
-    (32, 2): (
-        (-1, -2147483647, -1073741823, -1, 1073741823, 2147483647),
-        (31, 0, 1, 30, 1, 0),
-    ),
-    (32, 3): (
-        (
-            -2147483648,
-            -2147483647,
-            -238609294,
-            -1073741824,
-            238609294,
-            2147483647,
-        ),
-        (0, 0, 2, 0, 2, 0),
-    ),
-    (32, 5): (
-        (
-            -2147483648,
-            -2147483647,
-            -2147483646,
-            -1073741824,
-            2147483646,
-            2147483647,
-        ),
-        (0, 0, 0, 0, 0, 0),
-    ),
-    (32, 7): (
-        (
-            -2147483648,
-            -2147483647,
-            -306783378,
-            -1073741824,
-            306783378,
-            2147483647,
-        ),
-        (0, 0, 1, 0, 1, 0),
-    ),
-    (64, 2): (
-        (
-            -1,
-            -9223372036854775807,
-            -4611686018427387903,
-            -1,
-            4611686018427387903,
-            9223372036854775807,
-        ),
-        (63, 0, 1, 62, 1, 0),
-    ),
-    (64, 3): (
-        (
-            -9223372036854775808,
-            -9223372036854775807,
-            -3074457345618258602,
-            -4611686018427387904,
-            3074457345618258602,
-            9223372036854775807,
-        ),
-        (0, 0, 1, 0, 1, 0),
-    ),
-    (64, 5): (
-        (
-            -9223372036854775808,
-            -9223372036854775807,
-            -9223372036854775806,
-            -4611686018427387904,
-            9223372036854775806,
-            9223372036854775807,
-        ),
-        (0, 0, 0, 0, 0, 0),
-    ),
-    (64, 7): (
-        (
-            -9223372036854775808,
-            -188232082384791343,
-            -9223372036854775806,
-            -4611686018427387904,
-            9223372036854775806,
-            188232082384791343,
-        ),
-        (0, 2, 0, 0, 0, 2),
-    ),
-}
+# Integer dtypes available in this run, as in JAX's own test suite: int64 only
+# under JAX_ENABLE_X64=1. The widest is the default; the narrower ones check
+# that width is preserved rather than promoted.
+INT_DTYPES = tuple(
+    d
+    for d in (jnp.int8, jnp.int16, jnp.int32, jnp.int64)
+    if jax.dtypes.canonicalize_dtype(d) == jnp.dtype(d)
+)
 
 
 class DecomposeTest(parameterized.TestCase):
   """Tests for decompose edge cases and fori_loop bound assumptions."""
 
-  def test_max_representable_power_int32(self):
-    """Validates the fori_loop bound adapts to int32 dtype."""
-    max_v = ops._max_valuation(3, jnp.dtype(jnp.int32))
+  @parameterized.parameters(*INT_DTYPES)
+  def test_max_representable_power(self, dtype):
+    """Validates the fori_loop bound adapts to the input dtype."""
+    max_v = ops._max_valuation(3, jnp.dtype(dtype))
     val = 3**max_v
-    u, v = ops.decompose(jnp.array(val, dtype=jnp.int32), p=3)
-    np.testing.assert_array_equal(u, jnp.array(1, dtype=jnp.int32))
-    np.testing.assert_array_equal(v, jnp.array(max_v, dtype=jnp.int32))
-
-  def test_max_representable_power_int64(self):
-    """Validates fori_loop bound for int64 using jax.enable_x64 context."""
-    with jax.enable_x64():
-      max_v = ops._max_valuation(3, jnp.dtype(jnp.int64))
-      val = 3**max_v
-      u, v = ops.decompose(jnp.array(val, dtype=jnp.int64), p=3)
-      np.testing.assert_array_equal(u, jnp.array(1, dtype=jnp.int64))
-      np.testing.assert_array_equal(v, jnp.array(max_v, dtype=jnp.int64))
+    u, v = ops.decompose(jnp.array(val, dtype=dtype), p=3)
+    np.testing.assert_array_equal(u, jnp.array(1, dtype=dtype))
+    np.testing.assert_array_equal(v, jnp.array(max_v, dtype=dtype))
 
   def test_coprime_to_p(self):
     """Value coprime to p should have valuation 0."""
@@ -392,89 +283,98 @@ class DecomposeTest(parameterized.TestCase):
     # 3^39 fits in int64; 3^40 does not.
     self.assertEqual(ops._max_valuation(3, jnp.dtype(jnp.int64)), 39)
 
-  @parameterized.product(
-      x64=(False, True), p=(2, 3, 5, 7), compiled=(False, True)
-  )
-  def test_signed_endpoints_and_neighbours(self, x64, p, compiled):
-    with jax.enable_x64(x64):
-      dtype = jnp.asarray(0).dtype
-      info = np.iinfo(dtype)
-      values = np.array(
-          [
-              info.min,
-              info.min + 1,
-              info.min + 2,
-              info.min // 2,
-              *_INTERIOR_VALUES,
-              info.max - 1,
-              info.max,
-          ],
-          dtype=dtype,
+  @parameterized.product(dtype=INT_DTYPES, p=(2, 3, 5, 7))
+  def test_signed_endpoints_and_neighbours(self, dtype, p):
+    """`decompose` is exact at the signed dtype limits and their neighbours.
+
+    The most negative value has no positive counterpart in its dtype: in int8,
+    -128 exists but 128 does not, so `abs(-128)` returns -128. Taking `abs`
+    once broke `decompose` (issue #1).
+    """
+    info = np.iinfo(dtype)
+    endpoints = (
+        info.min,
+        info.min + 1,
+        info.min + 2,
+        info.min // 2,
+        info.max - 1,
+        info.max,
+    )
+    # p-adic valuation of each entry of `endpoints`, computed offline.
+    valuations = {
+        (8, 2): (7, 0, 1, 6, 1, 0),
+        (8, 3): (0, 0, 2, 0, 2, 0),
+        (8, 5): (0, 0, 0, 0, 0, 0),
+        (8, 7): (0, 0, 1, 0, 1, 0),
+        (16, 2): (15, 0, 1, 14, 1, 0),
+        (16, 3): (0, 0, 1, 0, 1, 0),
+        (16, 5): (0, 0, 0, 0, 0, 0),
+        (16, 7): (0, 1, 0, 0, 0, 1),
+        (32, 2): (31, 0, 1, 30, 1, 0),
+        (32, 3): (0, 0, 2, 0, 2, 0),
+        (32, 5): (0, 0, 0, 0, 0, 0),
+        (32, 7): (0, 0, 1, 0, 1, 0),
+        (64, 2): (63, 0, 1, 62, 1, 0),
+        (64, 3): (0, 0, 1, 0, 1, 0),
+        (64, 5): (0, 0, 0, 0, 0, 0),
+        (64, 7): (0, 2, 0, 0, 0, 2),
+    }[(info.bits, p)]
+    # Python ints are unbounded, so x // p**v is the exact unit.
+    expected = [(x // p**v, v) for x, v in zip(endpoints, valuations)]
+    unit, valuation = ops.decompose(jnp.asarray(endpoints, dtype=dtype), p)
+    self.assertEqual(unit.dtype, dtype)
+    self.assertEqual(valuation.dtype, dtype)
+    self.assertEqual(
+        list(zip(np.asarray(unit).tolist(), np.asarray(valuation).tolist())),
+        expected,
+    )
+
+  @parameterized.product(dtype=INT_DTYPES, p=(2, 3, 5))
+  def test_public_constructor_and_absolute_value(self, dtype, p):
+    """`pml.array(info.min)` stores its decomposition and keeps `log_radius`.
+
+    `abs()` reads the valuation back as p**-v.
+    """
+    info = np.iinfo(dtype)
+    value = jnp.asarray(info.min, dtype=dtype)
+    expected_u, expected_v = (-1, info.bits - 1) if p == 2 else (info.min, 0)
+    result = pml.array(value, log_radius=-2.0, p=p)
+    self.assertEqual(int(result.unit), expected_u)
+    self.assertEqual(int(result.valuation), expected_v)
+    self.assertEqual(int(result.center), int(value))
+    np.testing.assert_allclose(result.abs(), float(p) ** -expected_v)
+    self.assertEqual(float(result.log_radius), -2.0)
+
+  @parameterized.product(dtype=INT_DTYPES, p=(2, 3))
+  def test_batched_and_empty_inputs(self, dtype, p):
+    """`jit(vmap(decompose))` matches `decompose`; empty inputs keep shape."""
+    low = jnp.iinfo(dtype).min
+    values = jnp.array([[low, 0, 1], [low + 1, -(p**3), p**3]], dtype=dtype)
+    direct = ops.decompose(values, p)
+    batched = jax.jit(jax.vmap(lambda x: ops.decompose(x, p)))(values)
+    for actual, expected in zip(batched, direct):
+      np.testing.assert_array_equal(actual, expected)
+      self.assertEqual(actual.shape, values.shape)
+    for shape in ((0,), (2, 0)):
+      result = jax.jit(lambda x: ops.decompose(x, p))(
+          jnp.empty(shape, dtype=dtype)
       )
-      end_u, end_v = _EXPECTED_ENDPOINT_DECOMPOSITIONS[(info.bits, p)]
-      int_u, int_v = _EXPECTED_INTERIOR_DECOMPOSITIONS[p]
-      expected_u = [*end_u[:4], *int_u, *end_u[4:]]
-      expected_v = [*end_v[:4], *int_v, *end_v[4:]]
-      function = lambda x: ops.decompose(x, p)
-      if compiled:
-        function = jax.jit(function)
-      unit, valuation = function(jnp.asarray(values))
-      np.testing.assert_array_equal(unit, expected_u)
-      np.testing.assert_array_equal(valuation, expected_v)
-      self.assertEqual(unit.dtype, dtype)
-      self.assertEqual(valuation.dtype, dtype)
-      for x, u, v in zip(values, np.asarray(unit), np.asarray(valuation)):
-        self.assertEqual(int(u) * p ** int(v), int(x))
-        self.assertTrue(int(u) == 0 or int(u) % p != 0)
+      for component in result:
+        self.assertEqual(component.shape, shape)
+        self.assertEqual(component.dtype, values.dtype)
 
-  @parameterized.product(x64=(False, True), p=(2, 3, 5))
-  def test_public_constructor_and_absolute_value(self, x64, p):
-    with jax.enable_x64(x64):
-      dtype = jnp.asarray(0).dtype
-      info = np.iinfo(dtype)
-      value = jnp.asarray(info.min, dtype=dtype)
-      expected_u, expected_v = (-1, info.bits - 1) if p == 2 else (info.min, 0)
-      for constructor in (
-          lambda x: pml.array(x, log_radius=-2.0, p=p),
-          jax.jit(lambda x: pml.array(x, log_radius=-2.0, p=p)),
-      ):
-        result = constructor(value)
-        self.assertEqual(int(result.unit), expected_u)
-        self.assertEqual(int(result.valuation), expected_v)
-        self.assertEqual(int(result.center), int(value))
-        np.testing.assert_allclose(result.abs(), float(p) ** -expected_v)
-        self.assertEqual(float(result.log_radius), -2.0)
-
-  @parameterized.product(x64=(False, True), p=(2, 3))
-  def test_batched_and_empty_inputs(self, x64, p):
-    with jax.enable_x64(x64):
-      dtype = jnp.asarray(0).dtype
-      low = jnp.iinfo(dtype).min
-      values = jnp.array([[low, 0, 1], [low + 1, -(p**3), p**3]], dtype=dtype)
-      direct = ops.decompose(values, p)
-      batched = jax.jit(jax.vmap(lambda x: ops.decompose(x, p)))(values)
-      for actual, expected in zip(batched, direct):
-        np.testing.assert_array_equal(actual, expected)
-        self.assertEqual(actual.shape, values.shape)
-      for shape in ((0,), (2, 0)):
-        result = jax.jit(lambda x: ops.decompose(x, p))(
-            jnp.empty(shape, dtype=dtype)
-        )
-        for component in result:
-          self.assertEqual(component.shape, shape)
-          self.assertEqual(component.dtype, values.dtype)
-
-  @parameterized.parameters(2, 3, 5, 7)
-  def test_every_int8_value_matches_exact_reference(self, p):
-    # A deliberately explicit narrow input tests its complete finite domain.
-    values = np.arange(-128, 128, dtype=np.int8)
+  @parameterized.product(dtype=(jnp.int8, jnp.int16), p=(2, 3, 5, 7))
+  def test_every_value_matches_reference(self, dtype, p):
+    """`decompose` is exact on every int8 and int16 value, in Python ints."""
+    info = jnp.iinfo(dtype)
+    values = np.arange(info.min, info.max + 1, dtype=dtype)
     unit, valuation = jax.jit(lambda x: ops.decompose(x, p))(
         jnp.asarray(values)
     )
     self.assertEqual(unit.dtype, values.dtype)
     self.assertEqual(valuation.dtype, values.dtype)
-    # Exact Python-int check: in int8 arithmetic 2**7 wraps to -128, so the
-    # wrong decomposition (u, v) = (1, 7) of -128 would pass.
+    # Exact Python-int check: in `dtype` arithmetic, e.g. int8, 2**7 wraps to
+    # -128, so the wrong decomposition (u, v) = (1, 7) of -128 would pass.
     u, v, x = (np.asarray(a).tolist() for a in (unit, valuation, values))
     self.assertEqual([ui * p**vi for ui, vi in zip(u, v)], x)
     unit, valuation = np.asarray(unit), np.asarray(valuation)
@@ -483,14 +383,45 @@ class DecomposeTest(parameterized.TestCase):
     np.testing.assert_array_equal(valuation[values == 0], 0)
     np.testing.assert_array_equal(unit[values != 0] % p != 0, True)
 
-  def test_x64_enabled_preserves_explicit_int32_dtype(self):
-    with jax.enable_x64(True):
-      values = jnp.array([-(2**31), 0, 1], dtype=jnp.int32)
-      unit, valuation = jax.jit(lambda x: ops.decompose(x, 2))(values)
-      self.assertEqual(unit.dtype, values.dtype)
-      self.assertEqual(valuation.dtype, values.dtype)
-      np.testing.assert_array_equal(unit, [-1, 0, 1])
-      np.testing.assert_array_equal(valuation, [31, 0, 0])
+
+# Every public op, with a case for each static branch. `add` and `sub` between
+# two PArrays branch in Python on `is_padic`, which fails for arrays of more
+# than one element and under tracing, so they are listed with integer operands
+# only.
+_OP_CASES = (
+    ('array', lambda x: pml.array(x.center, log_radius=x.log_radius, p=x.p)),
+    ('absolute', ops.absolute),
+    ('is_padic', ops.is_padic),
+    ('add_int', lambda x: x + 4),
+    ('sub_int', lambda x: x - 2),
+    ('mul', lambda x: x * x),
+    ('mul_int', lambda x: x * -1),
+    ('neg', lambda x: -x),
+    ('power_2', lambda x: x**2),
+    ('power_3', lambda x: x**3),
+    ('decompose', lambda x: ops.decompose(x.center, x.p)),
+)
+
+
+class JitTest(parameterized.TestCase):
+  """Every public op runs under `jit` and `vmap` and matches its eager result.
+
+  Models built from these ops must compile and batch to run efficiently on
+  accelerators, so an op that works only eagerly (for example, Python control
+  flow on traced values) blocks scaling. `_OP_CASES` lists one case per op and
+  static branch.
+  """
+
+  @parameterized.named_parameters(*_OP_CASES)
+  def test_jit_and_vmap_match_eager(self, op_fn):
+    x = pml.array(jnp.array([9, 0, 5]), log_radius=[-2.0, -jnp.inf, -1.0], p=3)
+    expected = op_fn(x)
+    for transformed in (jax.jit(op_fn), jax.jit(jax.vmap(op_fn))):
+      actual = transformed(x)
+      self.assertEqual(jax.tree.structure(actual), jax.tree.structure(expected))
+      for got, want in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+        self.assertEqual(got.dtype, want.dtype)
+        np.testing.assert_array_equal(got, want)
 
 
 class BitwidthTest(parameterized.TestCase):

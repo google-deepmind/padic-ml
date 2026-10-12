@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import jax
 import jax.numpy as jnp
 import jaxtyping as jt
@@ -22,9 +23,26 @@ from padic_ml import _array
 
 array = pml.array
 
+# Integer dtypes available in this run, as in JAX's own test suite: int64 only
+# under JAX_ENABLE_X64=1. The widest is the default; the narrower ones check
+# that width is preserved rather than promoted.
+INT_DTYPES = tuple(
+    d
+    for d in (jnp.int8, jnp.int16, jnp.int32, jnp.int64)
+    if jax.dtypes.canonicalize_dtype(d) == jnp.dtype(d)
+)
 
-class PArrayTest(absltest.TestCase):
+
+class PArrayTest(parameterized.TestCase):
   """PArray methods that are stubs in _array.py are tested in ops_test.py."""
+
+  @parameterized.parameters(*INT_DTYPES)
+  def test_log_radius_dtype_ignores_unit_dtype(self, dtype):
+    x = array(jnp.array([1, 2], dtype=dtype), p=3)
+    self.assertEqual(x.dtype, jnp.dtype(dtype))
+    self.assertEqual(x.log_radius.dtype, _array._LOG_RADIUS_DTYPE)
+    disk = array(jnp.array([1, 2], dtype=dtype), log_radius=-2.0, p=3)
+    self.assertEqual(disk.log_radius.dtype, _array._LOG_RADIUS_DTYPE)
 
   def test_init(self):
     # Default log_radius is -inf

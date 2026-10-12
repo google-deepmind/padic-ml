@@ -38,9 +38,12 @@ def _is_prime(p: int) -> bool:
   return bool(sympy.isprime(p))
 
 
-def _matching_float_dtype(int_dtype: jnp.dtype) -> jnp.dtype:
-  """Returns the floating-point dtype of equal bitwidth to an integer dtype."""
-  return jnp.dtype(f'float{int_dtype.itemsize * 8}')
+# float32 for every unit dtype, even under x64. Rounding drops a radius step
+# below ~|ln r| * 2**-(m+1) of the radius: 0.05-1% for float16, close to tuned
+# steps at the radii classifiers start from (2**6 = 64 in the paper), but ~1e-7
+# for float32, ~4 orders below them. float64 helps only steps smaller still,
+# at twice the memory, low GPU throughput, and software emulation on TPU.
+_LOG_RADIUS_DTYPE = jnp.dtype(jnp.float32)
 
 
 class IntOperand:
@@ -92,7 +95,8 @@ class PArray:
   Attributes:
     unit: Integer unit representative coprime to p (or 0 if center is 0). int.
     valuation: Exact p-adic valuation v_p(c) (or 0 if center is 0). int.
-    log_radius: Log-radius of the disk. float.
+    log_radius: Log-radius of the disk. Its float dtype is the same for every
+      unit dtype, even under x64.
     p: Prime base p.
   """
 
@@ -246,9 +250,7 @@ def array(
   else:
     raise ValueError('Either center or (unit, valuation) must be provided.')
 
-  # Resolve the log-radius, matching the bitwidth of the integer payload so that
-  # 32-bit inputs do not silently incur 64-bit intermediates under jit.
-  float_dtype = _matching_float_dtype(u.dtype)
+  float_dtype = _LOG_RADIUS_DTYPE
   if log_radius is not None:
     r = jnp.asarray(log_radius, dtype=float_dtype)
   elif radius is not None:
