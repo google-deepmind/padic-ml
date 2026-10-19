@@ -23,6 +23,7 @@ import beartype
 import jax
 import jax.numpy as jnp
 import jaxtyping as jt
+import numpy as np
 import sympy
 
 # Runtime check of jaxtyping annotations (dtype, shape and broadcasting) by
@@ -36,6 +37,28 @@ typed = jt.jaxtyped(typechecker=beartype.beartype)
 def _is_prime(p: int) -> bool:
   """Cached primality check using sympy.isprime."""
   return bool(sympy.isprime(p))
+
+
+def _asarray_signed_int(
+    x, name: str, dtype: jnp.dtype | None = None
+) -> jax.Array:
+  """Converts `x` to a signed-integer `jax.Array`, rejecting host overflow."""
+  if isinstance(x, jax.Array):
+    if not jnp.issubdtype(x.dtype, jnp.signedinteger):
+      raise ValueError(f'{name} must have signed integer dtype, got {x.dtype}.')
+    return x
+  # Validate host inputs (int, sequence, ndarray) before transferring to JAX,
+  # since jnp.asarray silently wraps int64 ndarrays to int32 when x64 is off.
+  host = np.asarray(x)
+  if not np.issubdtype(host.dtype, np.signedinteger):
+    raise ValueError(
+        f'{name} must have signed integer dtype, got {host.dtype}.'
+    )
+  target = jax.dtypes.canonicalize_dtype(host.dtype if dtype is None else dtype)
+  info = np.iinfo(target)
+  if host.size and (host.min() < info.min or host.max() > info.max):
+    raise OverflowError(f'{name} has values outside {target}.')
+  return jnp.asarray(host, dtype=target)
 
 
 # float32 for every unit dtype, even under x64. Rounding drops a radius step
@@ -201,17 +224,25 @@ def array(
     log_radius: Log-radius of the disk (base p). Defaults to -inf (a strictly
       p-adic point) if both `radius` and `log_radius` are omitted.
     unit: Integer unit representative coprime to p (or 0 if center is 0). Must
-      be provided together with `valuation` when `center` is omitted.
+      be provided together with `valuation` when `center` is omitted. A Python
+      int or sequence takes the dtype of an array `valuation`; two arrays
+      promote to a common dtype. Coprimality is a precondition and is not
+      checked: a unit divisible by p still gives the right center, but
+        `valuation` then understates v_p(c) and `absolute` overstates |c|_p.
     valuation: Exact p-adic valuation v_p(c) (or 0 if center is 0). Must be
-      provided together with `unit` when `center` is omitted.
+      provided together with `unit` when `center` is omitted. A Python int or
+      sequence takes the dtype of an array `unit`.
 
   Returns:
     A PArray in canonical (unit, valuation, log_radius) form.
 
   Raises:
+    OverflowError: If a Python or NumPy integer `center`, `unit`, or `valuation`
+      does not fit in the target signed integer dtype.
     ValueError: If p is not prime, if both `radius` and `log_radius` are given,
-      if `radius` is negative, if the integer arguments are not of integer
-      dtype, or if neither `center` nor `(unit, valuation)` is provided.
+      if a Python int or float `radius` is negative, if the integer arguments
+      are not of signed integer dtype, or if neither `center` nor
+      `(unit, valuation)` is provided.
   """
   if p < 2 or not _is_prime(p):
     raise ValueError(f'Prime base p must be a prime >= 2, got {p}.')
@@ -220,18 +251,23 @@ def array(
 
   # Resolve the canonical (unit, valuation) pair.
   if unit is not None and valuation is not None:
-    u = jnp.asarray(unit)
-    v = jnp.asarray(valuation)
-    if not jnp.issubdtype(u.dtype, jnp.integer):
-      raise ValueError(f'unit must have integer dtype, got {u.dtype}.')
-    if not jnp.issubdtype(v.dtype, jnp.integer):
-      raise ValueError(f'valuation must have integer dtype, got {v.dtype}.')
+    # A Python int or sequence takes the dtype of the other argument, as a
+    # weakly typed scalar does in JAX; two arrays promote to a common dtype.
+    if hasattr(unit, 'dtype') and not hasattr(valuation, 'dtype'):
+      u = _asarray_signed_int(unit, 'unit')
+      v = _asarray_signed_int(valuation, 'valuation', dtype=u.dtype)
+    elif hasattr(valuation, 'dtype') and not hasattr(unit, 'dtype'):
+      v = _asarray_signed_int(valuation, 'valuation')
+      u = _asarray_signed_int(unit, 'unit', dtype=v.dtype)
+    else:
+      u = _asarray_signed_int(unit, 'unit')
+      v = _asarray_signed_int(valuation, 'valuation')
+    dtype = jnp.result_type(u, v)
+    u, v = u.astype(dtype), v.astype(dtype)
     # Zero has no valuation; pin it to 0 so equal values compare equal.
     v = jnp.broadcast_to(jnp.where(u == 0, 0, v), u.shape)
   elif center is not None:
-    c = jnp.asarray(center)
-    if not jnp.issubdtype(c.dtype, jnp.integer):
-      raise ValueError(f'center must have integer dtype, got {c.dtype}.')
+    c = _asarray_signed_int(center, 'center')
     # Deferred to break the _array <-> ops cycle, as in the PArray operator
     # methods above.
     from padic_ml import ops  # pylint: disable=g-import-not-at-top
@@ -244,9 +280,11 @@ def array(
   if log_radius is not None:
     r = jnp.asarray(log_radius, dtype=float_dtype)
   elif radius is not None:
-    rad = jnp.asarray(radius, dtype=float_dtype)
-    if jnp.any(rad < 0):
+    # Check Python numeric scalars eagerly; for jax.Array inputs (including
+    # under jax.jit), jnp.log maps negative radii to NaN.
+    if isinstance(radius, (int, float)) and radius < 0:
       raise ValueError('Radius must be non-negative.')
+    rad = jnp.asarray(radius, dtype=float_dtype)
     log_p = jnp.log(jnp.asarray(p, dtype=float_dtype))
     r = jnp.where(
         rad == 0,

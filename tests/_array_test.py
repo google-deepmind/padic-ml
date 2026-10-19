@@ -159,6 +159,69 @@ class PArrayTest(parameterized.TestCase):
     with self.assertRaises(ValueError):
       _array.asarray(x, p=5)
 
+  @parameterized.parameters(*INT_DTYPES)
+  def test_python_int_unit_or_valuation_takes_the_other_dtype(self, dtype):
+    x = _array.array(unit=jnp.asarray(1, dtype=dtype), valuation=5, p=3)
+    self.assertEqual(x.valuation.dtype, dtype)
+    y = _array.array(unit=1, valuation=jnp.asarray(5, dtype=dtype), p=3)
+    self.assertEqual(y.unit.dtype, dtype)
+    z = _array.array(
+        unit=jnp.asarray([1, 2], dtype=dtype), valuation=[5, 6], p=3
+    )
+    self.assertEqual(z.valuation.dtype, dtype)
+
+  def test_unit_and_valuation_arrays_promote(self):
+    x = _array.array(
+        unit=jnp.asarray(1, dtype=jnp.int8),
+        valuation=jnp.asarray(300, dtype=jnp.int16),
+        p=3,
+    )
+    self.assertEqual(x.unit.dtype, jnp.int16)
+    self.assertEqual(x.valuation.dtype, jnp.int16)
+    self.assertEqual(int(x.valuation), 300)
+
+
+class HostIntInputTest(parameterized.TestCase):
+  """NumPy integers outside the dtype JAX converts them to raise OverflowError."""
+
+  @parameterized.named_parameters(
+      ('numpy_scalar', lambda v: _array.array(np.int64(v), p=3)),
+      ('numpy_array', lambda v: _array.array(np.array([v]), p=3)),
+      (
+          'numpy_unit',
+          lambda v: _array.array(unit=np.int64(v), valuation=0, p=3),
+      ),
+  )
+  def test_int64_values_require_x64(self, construct):
+    # Unchecked int32 conversion wraps 2**31 + 1 to -2147483647.
+    value = 2**31 + 1
+    if jax.config.jax_enable_x64:
+      x = construct(value)
+      self.assertEqual(x.dtype, jnp.int64)
+      self.assertEqual(int(x.center.item()), value)
+    else:
+      with self.assertRaises(OverflowError):
+        construct(value)
+
+  def test_in_range_numpy_int64_succeeds(self):
+    # NumPy defaults to int64 on 64-bit hosts; values that fit in int32 should
+    # still narrow to int32 when x64 is disabled.
+    x = _array.array(np.array([-12, 45], dtype=np.int64), p=3)
+    self.assertEqual(
+        x.dtype, jnp.int64 if jax.config.jax_enable_x64 else jnp.int32
+    )
+    np.testing.assert_array_equal(x.center, [-12, 45])
+
+  def test_unsigned_and_bool_rejected(self):
+    for bad in (True, [True], np.uint8(5), np.uint64(5), jnp.uint32(5)):
+      with self.assertRaises(ValueError):
+        _array.array(bad, p=3)
+
+  def test_array_constructor_supports_jit(self):
+    build = jax.jit(lambda c, r: _array.array(c, radius=r, p=3))
+    x = build(jnp.array([1, 1, 3]), jnp.array([-1.0, 0.0, 9.0]))
+    np.testing.assert_allclose(x.log_radius, [np.nan, -np.inf, 2.0])
+
 
 class TypedTest(absltest.TestCase):
   """Tests for the `_array.typed` decorator."""
