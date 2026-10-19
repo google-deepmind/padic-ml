@@ -76,7 +76,16 @@ def multiply(
     a: jt.Shaped[PArray, '*#N'],
     b: jt.Shaped[PArray, '*#N'] | IntOperand['*#N'],
 ) -> jt.Shaped[PArray, '*N']:
-  """Multiplicativity of seminorms on the Berkovich line."""
+  """Multiplicativity of seminorms on the Berkovich line.
+
+  A Python int `b` takes the dtype of `a`, as a weakly typed scalar does in
+  JAX.
+
+  Raises:
+    OverflowError: If a Python int `b` does not fit in the dtype of `a`.
+  """
+  if isinstance(b, int):
+    b = jnp.asarray(b, dtype=a.dtype)
   b = _array.asarray(b, p=a.p)
   new_unit = a.unit * b.unit
   new_valuation = jnp.where(new_unit == 0, 0, a.valuation + b.valuation)
@@ -117,8 +126,10 @@ def power(a: jt.Shaped[PArray, '*N'], exponent: int) -> jt.Shaped[PArray, '*N']:
 
   terms_list = []
   for k in range(1, exponent + 1):
-    coefficient = math.comb(exponent, k)
-    _, v_comb = decompose(coefficient, a.p)
+    comb, v_comb = math.comb(exponent, k), 0
+    while comb % a.p == 0:
+      comb //= a.p
+      v_comb += 1
     is_zero_term = (a.unit == 0) & (k < exponent)
     v_term = v_comb + (exponent - k) * a.valuation
     term_log_radius = jnp.where(
@@ -186,39 +197,38 @@ def decompose(
   For each element, factors x = u * p^v such that p does not divide u
   (or u = 0, v = 0 if x = 0).
 
-  Uses fori_loop with a static bound (the maximum valuation for the input
-  dtype) instead of while_loop. This eliminates the per-iteration jnp.any()
-  global synchronization barrier that while_loop's cond_fun requires, making
-  each iteration purely element-wise.
+  Divides out p**s for s running over the powers of two from the largest one
+  not above the maximum valuation max_v of the dtype down to 1, so every
+  valuation in [0, max_v] is reached in at most log2(max_v) + 1 element-wise
+  steps in the input dtype.
 
   Returns:
     (unit, valuation): unit tensor u in Z and int valuation tensor v in Z.
   """
   x_arr = jnp.asarray(x)
   is_zero = x_arr == 0
-  # Replace zeros with 1 to avoid division-by-zero in the loop body.
+  # Zero is divisible by every power of p and would accumulate the full
+  # valuation; replacing it by 1 keeps its lanes inert until the final mask.
   # Divide signed values directly: abs(minimum signed integer) overflows.
-  safe_x = jnp.where(is_zero, 1, x_arr)
+  curr_x = jnp.where(is_zero, 1, x_arr)
+  val = jnp.zeros_like(x_arr)
 
-  def body_fun(_, state):
-    curr_x, val = state
-    divisible = curr_x % p == 0
-    # Only divide elements still divisible by p; others pass through.
-    next_x = jnp.where(divisible, curr_x // p, curr_x)
-    next_val = jnp.where(divisible, val + 1, val)
-    return next_x, next_val
-
-  # Upper bound on iterations: no integer of this dtype can have a p-adic
-  # valuation exceeding this, so the loop is guaranteed to finish all elements.
-  max_iters = _max_valuation(p, x_arr.dtype)
-  init_val = jnp.zeros_like(safe_x)
-  final_x, final_val = jax.lax.fori_loop(
-      0, max_iters, body_fun, (safe_x, init_val)
-  )
+  max_v = _max_valuation(p, x_arr.dtype)
+  step = 1 << (max_v.bit_length() - 1) if max_v else 0
+  # For odd p, p**step <= p**max_v fits by definition of max_v. For p = 2,
+  # max_v = bits - 1 is never a power of two, so step <= bits / 2 and 2**step
+  # fits as well.
+  assert p**step <= jnp.iinfo(x_arr.dtype).max, (p, step, x_arr.dtype)
+  while step:
+    p_step = p**step
+    divisible = (curr_x % p_step) == 0
+    curr_x = jnp.where(divisible, curr_x // p_step, curr_x)
+    val = jnp.where(divisible, val + step, val)
+    step >>= 1
 
   # Division already preserves the sign; canonicalize zeros to (u=0, v=0).
-  unit = jnp.where(is_zero, 0, final_x)
-  valuation = jnp.where(is_zero, 0, final_val)
+  unit = jnp.where(is_zero, 0, curr_x)
+  valuation = jnp.where(is_zero, 0, val)
   return unit, valuation
 
 

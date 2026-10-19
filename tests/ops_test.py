@@ -14,7 +14,6 @@
 
 """Unit tests for PArray and p-adic operations in ops module."""
 
-import itertools
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
@@ -149,6 +148,15 @@ class OpsTest(absltest.TestCase):
     self.assertEqual(a3.unit, 125)
     self.assertEqual(a3.valuation, 6)
 
+    # Radius of the cube of a ball. The distance from an arbitrary point to
+    # the center is |(1 + t)**3 - 1|_3 = |3t + 3t**2 + t**3|_3. If
+    # |t|_3 <= 1/9, it is determined by the term with maximum norm
+    # |3t|_3 = 1/27, so log_radius is -3. (Note the dependence on the
+    # coefficient 3 from the binomial expansion.)
+    cube = pml.array(1, log_radius=-2.0, p=3) ** 3
+    self.assertEqual(cube.unit, 1)
+    self.assertAlmostEqual(cube.log_radius, -3.0)
+
   def test_zero_edge_cases(self):
     """Verify operations involving exact zeros (u=0, v=0)."""
     zero = pml.array(0, p=3)
@@ -242,11 +250,11 @@ INT_DTYPES = tuple(
 
 
 class DecomposeTest(parameterized.TestCase):
-  """Tests for decompose edge cases and fori_loop bound assumptions."""
+  """Tests for `decompose` across integer dtypes and primes."""
 
   @parameterized.parameters(*INT_DTYPES)
   def test_max_representable_power(self, dtype):
-    """Validates the fori_loop bound adapts to the input dtype."""
+    """Validates `decompose` reaches the largest power of p in `dtype`."""
     max_v = ops._max_valuation(3, jnp.dtype(dtype))
     val = 3**max_v
     u, v = ops.decompose(jnp.array(val, dtype=dtype), p=3)
@@ -360,9 +368,7 @@ class DecomposeTest(parameterized.TestCase):
     """`decompose` is exact on every int8 and int16 value, in Python ints."""
     info = jnp.iinfo(dtype)
     values = np.arange(info.min, info.max + 1, dtype=dtype)
-    unit, valuation = jax.jit(lambda x: ops.decompose(x, p))(
-        jnp.asarray(values)
-    )
+    unit, valuation = ops.decompose(jnp.asarray(values), p)
     self.assertEqual(unit.dtype, values.dtype)
     self.assertEqual(valuation.dtype, values.dtype)
     # Exact Python-int check: in `dtype` arithmetic, e.g. int8, 2**7 wraps to
@@ -375,6 +381,40 @@ class DecomposeTest(parameterized.TestCase):
     np.testing.assert_array_equal(valuation[values == 0], 0)
     np.testing.assert_array_equal(unit[values != 0] % p != 0, True)
 
+  def test_no_power_of_p_fits(self):
+    """With p above the dtype maximum, every value is its own unit."""
+    # 131 > iinfo(int8).max, so the loop in `decompose` runs zero steps.
+    self.assertEqual(ops._max_valuation(131, jnp.dtype(jnp.int8)), 0)
+    values = jnp.asarray([-128, -1, 0, 1, 127], dtype=jnp.int8)
+    with jax.disable_jit():
+      eager_result = ops.decompose(values, 131)
+    jit_result = jax.jit(lambda x: ops.decompose(x, 131))(values)
+    for unit, valuation in (eager_result, jit_result):
+      self.assertEqual(unit.dtype, jnp.int8)
+      np.testing.assert_array_equal(unit, [-128, -1, 0, 1, 127])
+      np.testing.assert_array_equal(valuation, [0, 0, 0, 0, 0])
+
+
+class IntOperandTest(parameterized.TestCase):
+  """A Python int operand takes the dtype of the PArray, as in JAX."""
+
+  @parameterized.parameters(*INT_DTYPES)
+  def test_python_int_operand_keeps_dtype(self, dtype):
+    x = pml.array(jnp.asarray(5, dtype=dtype), p=3)
+    for result in (x * 2, 2 * x, -x, x * 9):
+      self.assertEqual(result.unit.dtype, dtype)
+      self.assertEqual(result.valuation.dtype, dtype)
+      self.assertEqual(result.log_radius.dtype, _array._LOG_RADIUS_DTYPE)
+
+  def test_python_int_operand_beyond_dtype_raises(self):
+    # Cast to int8, 1000 would wrap to -24 and 2**20 to 0, an exact zero.
+    x = pml.array(jnp.asarray(5, dtype=jnp.int8), p=3)
+    for big in (1000, 2**20):
+      with self.assertRaises(OverflowError):
+        _ = x * big
+      with self.assertRaises(OverflowError):
+        _ = big * x
+
 
 # Every public op, with a case for each static branch. `add` and `subtract`
 # between two PArrays branch in Python on `ispadic`, which fails for arrays of
@@ -382,6 +422,12 @@ class DecomposeTest(parameterized.TestCase):
 # operands only.
 _OP_CASES = (
     ('array', lambda x: pml.array(x.center, log_radius=x.log_radius, p=x.p)),
+    (
+        'array_unit_valuation',
+        lambda x: pml.array(
+            unit=x.unit, valuation=x.valuation, log_radius=x.log_radius, p=x.p
+        ),
+    ),
     ('absolute', ops.absolute),
     ('ispadic', ops.ispadic),
     ('add_int', lambda x: x + 4),
@@ -395,62 +441,65 @@ _OP_CASES = (
 )
 
 
-class JitTest(parameterized.TestCase):
-  """Every public op runs under `jit` and `vmap` and matches its eager result.
+def _traced_dtypes(jaxpr) -> set[np.dtype]:
+  """Dtypes of constants and equation operands, including nested jaxprs."""
+  # Skips Python scalars passed into JAX's own jitted functions (e.g.
+  # `jnp.remainder`): weakly typed scalars of the default int or float dtype,
+  # which take the other operand's dtype.
+  python_scalar = {jnp.asarray(0).dtype, jnp.asarray(0.0).dtype}
+  dtypes = {c.dtype for c in jaxpr.consts}
+  for eqn in jaxpr.jaxpr.eqns:
+    dtypes.update(v.aval.dtype for v in eqn.outvars)
+    dtypes.update(
+        v.aval.dtype
+        for v in eqn.invars
+        if not (
+            v.aval.weak_type
+            and not v.aval.shape
+            and v.aval.dtype in python_scalar
+        )
+    )
+    for param in eqn.params.values():
+      for sub in param if isinstance(param, tuple) else (param,):
+        if hasattr(sub, 'jaxpr'):
+          dtypes |= _traced_dtypes(sub)
+  return dtypes
 
-  Models built from these ops must compile and batch to run efficiently on
-  accelerators, so an op that works only eagerly (for example, Python control
-  flow on traced values) blocks scaling. `_OP_CASES` lists one case per op and
-  static branch.
+
+class JitTest(parameterized.TestCase):
+  """Every public op runs under `jit` and `vmap` and preserves operand dtypes.
+
+  Models built from these ops must compile, batch, and avoid silent dtype
+  promotions (such as float64 or int32 intermediates from narrower inputs) to
+  run efficiently on accelerators. `_OP_CASES` lists one case per op and static
+  branch.
   """
 
   @parameterized.named_parameters(*_OP_CASES)
-  def test_jit_and_vmap_match_eager(self, op_fn):
-    x = pml.array(jnp.array([9, 0, 5]), log_radius=[-2.0, -jnp.inf, -1.0], p=3)
-    expected = op_fn(x)
-    for transformed in (jax.jit(op_fn), jax.jit(jax.vmap(op_fn))):
-      actual = transformed(x)
-      self.assertEqual(jax.tree.structure(actual), jax.tree.structure(expected))
-      for got, want in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
-        self.assertEqual(got.dtype, want.dtype)
-        np.testing.assert_array_equal(got, want)
-
-
-class BitwidthTest(parameterized.TestCase):
-  """No operation may introduce a 64-bit intermediate for a 32-bit PArray.
-
-  A silent float64 upcast (classically from `jnp.float_`, which is float64
-  under x64) stays numerically correct while doubling memory traffic, and f64
-  is emulated on TPU. No correctness test would catch it, hence this
-  white-box scan of the traced jaxpr.
-
-  These run under `jax.enable_x64(True)` on purpose: in the default x32 mode
-  float64 is unreachable, so the assertion would hold vacuously.
-
-  `negative` and `subtract` are omitted because they are defined as
-  `multiply(a, -1)` and `add(a, -b)`, so they are covered transitively.
-  `ispadic` returns bool and `to_expansion` is pure Python.
-  """
-
-  @parameterized.named_parameters(
-      ('absolute', ops.absolute),
-      ('multiply', lambda x: ops.multiply(x, x)),
-      ('power', lambda x: ops.power(x, 3)),
-  )
-  def test_no_64bit_intermediates(self, op_fn):
-    with jax.enable_x64(True):
-      arr32 = pml.array(jnp.array([9, 0, 5], dtype=jnp.int32), p=3)
-      jaxpr = jax.make_jaxpr(op_fn)(arr32)
-      eqn_vars = itertools.chain.from_iterable(
-          (*eqn.invars, *eqn.outvars) for eqn in jaxpr.jaxpr.eqns
+  def test_jit_and_vmap_match_eager_and_keep_dtypes(self, op_fn):
+    for dtype in INT_DTYPES:
+      x = pml.array(
+          jnp.array([9, 0, 5], dtype=dtype),
+          log_radius=[-2.0, -jnp.inf, -1.0],
+          p=3,
       )
-      eqn_dtypes = {v.aval.dtype for v in eqn_vars}
-      const_dtypes = {c.dtype for c in jaxpr.consts}
-      self.assertEmpty(
-          (eqn_dtypes | const_dtypes) & {jnp.float64, jnp.int64},
-          f'64-bit types in a 32-bit jaxpr: eqns={eqn_dtypes},'
-          f' consts={const_dtypes}',
-      )
+      expected = op_fn(x)
+      for transformed in (jax.jit(op_fn), jax.jit(jax.vmap(op_fn))):
+        actual = transformed(x)
+        self.assertEqual(
+            jax.tree.structure(actual), jax.tree.structure(expected)
+        )
+        for got, want in zip(
+            jax.tree.leaves(actual), jax.tree.leaves(expected)
+        ):
+          self.assertEqual(got.dtype, want.dtype)
+          np.testing.assert_array_equal(got, want)
+
+      allowed = {x.dtype, x.log_radius.dtype, jnp.dtype(bool)}
+      for fn in (op_fn, jax.vmap(op_fn)):
+        self.assertContainsSubset(
+            _traced_dtypes(jax.make_jaxpr(fn)(x)), allowed
+        )
 
 
 if __name__ == '__main__':
