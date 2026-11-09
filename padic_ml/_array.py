@@ -159,6 +159,11 @@ class PArray:
   #
   # pylint: disable=g-import-not-at-top
 
+  def __abs__(self) -> jt.Array:
+    from padic_ml import ops
+
+    return ops.absolute(self)
+
   def __add__(self, other: PArray | IntOperand['...']) -> PArray:
     from padic_ml import ops
 

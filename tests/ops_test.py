@@ -40,10 +40,55 @@ class OpsTest(absltest.TestCase):
     zero = pml.array(0, p=3)
     self.assertAlmostEqual(ops.absolute(zero), 0.0)
 
-  def test_absolute_dtype_ignores_unit_dtype(self):
+    # |2/27|_3 = 3^3 = 27
+    frac = pml.array(unit=2, valuation=-3, p=3)
+    self.assertAlmostEqual(ops.absolute(frac), 27.0)
+
+  def test_absolute_is_disk_seminorm(self):
+    """ops.absolute(D(c, r)) = max(|c|_p, r) across integer storage widths."""
+
+    def check(x, expected):
+      for result in (ops.absolute(x), abs(x)):
+        self.assertEqual(result.dtype, _array._LOG_RADIUS_DTYPE)
+        np.testing.assert_allclose(result, expected, rtol=1e-6)
+
     for dtype in INT_DTYPES:
-      x = pml.array(jnp.array([9, 0, 5], dtype=dtype), p=3)
-      self.assertEqual(ops.absolute(x).dtype, _array._LOG_RADIUS_DTYPE)
+      with self.subTest(dtype=jnp.dtype(dtype).name):
+        # p=3: D(0, 1) has seminorm 1 while its center norm is 0;
+        # D(1, 1) = D(0, 1) has the same seminorm; in D(9, 1/3) the radius
+        # dominates |9|_3 = 1/9, in D(9, 1/81) the center does; an exact point
+        # gives |c|_p; the truncated zero D(0, 1/9) reports its bound 1/9.
+        check(
+            pml.array(
+                jnp.asarray([0, 1, 9, 9, 5, 0], dtype=dtype),
+                log_radius=[0.0, 0.0, -1.0, -4.0, -jnp.inf, -2.0],
+                p=3,
+            ),
+            [1.0, 1.0, 1 / 3, 1 / 9, 1.0, 1 / 9],
+        )
+        # Negative valuations with radii: D(1/3, 9) gives 9, D(2/27, 1)
+        # gives 27.
+        check(
+            pml.array(
+                unit=jnp.asarray([1, 2], dtype=dtype),
+                valuation=[-1, -3],
+                log_radius=[2.0, 0.0],
+                p=3,
+            ),
+            [9.0, 27.0],
+        )
+        # A radius that is not a power of p: the seminorm is the supremum over
+        # C_p, so D(0, 1/2) gives 1/2.
+        check(pml.array(jnp.asarray(0, dtype=dtype), radius=0.5, p=3), 0.5)
+        # A NaN log_radius propagates, and +inf gives inf.
+        check(
+            pml.array(
+                jnp.asarray([1, 1], dtype=dtype),
+                log_radius=[jnp.nan, jnp.inf],
+                p=3,
+            ),
+            [jnp.nan, jnp.inf],
+        )
 
   def test_ispadic(self):
     a = pml.array([1, 2], log_radius=[-1.0, -2.0], p=2)
@@ -333,7 +378,7 @@ class DecomposeTest(parameterized.TestCase):
   def test_public_constructor_and_absolute_value(self, dtype, p):
     """`pml.array(info.min)` stores its decomposition and keeps `log_radius`.
 
-    `ops.absolute` reads the valuation back as p**-v.
+    `ops.absolute` returns the disk seminorm `max(p**-v, r)`.
     """
     info = np.iinfo(dtype)
     value = jnp.asarray(info.min, dtype=dtype)
@@ -342,7 +387,7 @@ class DecomposeTest(parameterized.TestCase):
     self.assertEqual(int(result.unit), expected_u)
     self.assertEqual(int(result.valuation), expected_v)
     self.assertEqual(int(result.center), int(value))
-    np.testing.assert_allclose(ops.absolute(result), float(p) ** -expected_v)
+    np.testing.assert_allclose(ops.absolute(result), 0.25 if p == 2 else 1.0)
     self.assertEqual(float(result.log_radius), -2.0)
 
   @parameterized.product(dtype=INT_DTYPES, p=(2, 3))

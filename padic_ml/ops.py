@@ -29,14 +29,30 @@ typed = _array.typed
 
 @typed
 def absolute(x: jt.Shaped[PArray, '*N']) -> jt.Float[jax.Array, '*N']:
-  """Computes the p-adic norm |x|_p = p^{-v_p(x)} (0 if unit == 0)."""
-  # The result takes the float dtype of log_radius.
+  """Computes the Berkovich disk seminorm max(|c|_p, r) of D(c, r).
+
+  This is the Berkovich point zeta_{c, r} evaluated at the coordinate t: the
+  supremum of |t|_p over the closed disk {t in C_p : |t - c|_p <= r}. For an
+  exact point (r = 0) it is the p-adic norm |c|_p = p^{-v_p(c)}, which is 0 for
+  c = 0. D(0, 1) has seminorm 1, and equal disks such as D(1, 1) = D(0, 1) have
+  equal seminorms.
+
+  The result has the float dtype of `log_radius`, so it underflows to 0 or
+  overflows to inf where p**-v_p(c) or the radius leaves that dtype's range.
+  """
   float_dtype = x.log_radius.dtype
-  return jnp.where(
+  p_float = jnp.asarray(x.p, dtype=float_dtype)
+  center_norm = jnp.where(
       x.unit == 0,
       jnp.asarray(0.0, dtype=float_dtype),
-      jnp.asarray(x.p, dtype=float_dtype) ** (-x.valuation),
+      p_float ** (-x.valuation.astype(float_dtype)),
   )
+  radius = jnp.where(
+      jnp.isneginf(x.log_radius),
+      jnp.asarray(0.0, dtype=float_dtype),
+      p_float**x.log_radius,
+  )
+  return jnp.maximum(center_norm, radius)
 
 
 @typed
