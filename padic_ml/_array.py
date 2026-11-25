@@ -24,6 +24,7 @@ import jax
 import jax.numpy as jnp
 import jaxtyping as jt
 import numpy as np
+from padic_ml import _numerics
 import sympy
 
 # Runtime check of jaxtyping annotations (dtype, shape and broadcasting) by
@@ -37,6 +38,54 @@ typed = jt.jaxtyped(typechecker=beartype.beartype)
 def _is_prime(p: int) -> bool:
   """Cached primality check using sympy.isprime."""
   return bool(sympy.isprime(p))
+
+
+@dataclasses.dataclass(frozen=True)
+class PInfo:
+  """Base-p unit limits for a signed integer dtype, analogous to `jnp.iinfo`.
+
+  Where `jnp.iinfo` reports `bits` and [min, max] in base 2, PInfo reports
+  `digits` and [-bound, bound] in base p.
+
+  Attributes:
+    p: Prime base.
+    dtype: Signed integer `jnp.dtype`.
+    digits: K, the largest integer with p**K - 1 <= iinfo(dtype).max.
+    bound: B = p**K - 1. Units in [-B, B] are stored exactly.
+  """
+
+  p: int
+  dtype: jnp.dtype
+  digits: int
+  bound: int
+
+
+def pinfo(p: int, dtype: jax.typing.DTypeLike) -> PInfo:
+  """Returns base-p unit bounds for `dtype`, analogous to `jnp.iinfo`.
+
+  Inspects `jnp.dtype(dtype)` directly. `jnp.int64` reports 64-bit bounds even
+  when `jax_enable_x64` is disabled, matching `jnp.iinfo`.
+
+  Args:
+    p: Prime base (prime integer >= 2).
+    dtype: Signed integer dtype or dtype-like object.
+
+  Returns:
+    A `PInfo(p, dtype, digits, bound)` with bound = p**digits - 1.
+
+  Raises:
+    ValueError: If `p` is not prime, if `dtype` is not a signed integer dtype,
+      or if no base-p digit fits in `dtype` (p - 1 > iinfo(dtype).max).
+  """
+  if not _is_prime(p):
+    raise ValueError(f'Prime base p must be a prime >= 2, got {p}.')
+  resolved = jnp.dtype(dtype)
+  if not jnp.issubdtype(resolved, jnp.signedinteger):
+    raise ValueError(f'dtype must be a signed integer dtype, got {resolved}.')
+  digits, bound = _numerics.max_digits(p, resolved)
+  if digits == 0:
+    raise ValueError(f'No base-{p} digit fits in {resolved}.')
+  return PInfo(p=p, dtype=resolved, digits=digits, bound=bound)
 
 
 def _asarray_signed_int(
@@ -102,25 +151,29 @@ class FloatOperand:
 )
 @dataclasses.dataclass(eq=False, frozen=True, kw_only=True)
 class PArray:
-  """DO NOT INIT DIRECTLY; use `(as)array()`. Array of 'continuous' p-adics.
+  """Array of Berkovich disks D(unit * p**valuation, p**log_radius) over Q_p.
 
-  These are elements zeta_{unit * p^valuation, p^log_radius} of the p-adic
-  convex hull of Qp. In a normalized (unit, valuation) pair, unit is coprime to
-  p, or (0,0) if c = 0, such that c = unit * p^valuation. Details on this
-  representation:
+  Construct via `array` or `asarray`, which validate and canonicalize inputs.
+  Call `PArray(...)` directly only with already-canonical fields. (JAX invokes
+  `PArray(...)` on every pytree unflatten without validation.)
+
+  Each element represents the closed disk (Berkovich point)
+  zeta_{unit * p**valuation, p**log_radius} with center c = unit * p**valuation
+  in Z[1/p]. In canonical form, `unit` is coprime to p in [-B, B] (where
+  B = p**K - 1 from `pinfo`), or `(unit, valuation) = (0, 0)` when c = 0. Units
+  outside [-B, B] are reduced modulo p**K and `log_radius` widens to at least
+  -(valuation + K), so ops under `jax.jit` widen the radius rather than raise.
+  Details on unit-valuation representation:
   https://doc.sagemath.org/html/en/reference/padics/sage/rings/padics/tutorial.html#terminology-and-types-of-p-adics
   https://flintlib.org/doc/padic.html
 
-  NOTE: With integer units, we can only represent Z[1/p] in Qp exactly. However,
-  this set is dense, so for non-zero radii, we can choose the center to be in
-  Z[1/p].
-
   Attributes:
-    unit: Integer unit representative coprime to p (or 0 if center is 0). int.
-    valuation: Exact p-adic valuation v_p(c) (or 0 if center is 0). int.
-    log_radius: Log-radius of the disk. Its float dtype is the same for every
-      unit dtype, even under x64.
-    p: Prime base p.
+    unit: Integer unit coprime to p in [-B, B] (or 0 if center is 0).
+    valuation: Exact p-adic valuation v_p(c) (or 0 if center is 0).
+    log_radius: Base-p log-radius log_p(r) of the disk, -inf for an exact point
+      (r = 0), +inf for the whole line, or NaN if a valuation left the integer
+      dtype. Always float32, even under `jax_enable_x64`.
+    p: Prime base.
   """
 
   unit: jt.Int[jt.Array, '*N']
@@ -209,10 +262,10 @@ def array(
 ) -> PArray:
   """Constructs a PArray, validating and canonicalizing its arguments.
 
-  This is the eager entry point for building a PArray, analogous to `jnp.array`.
-  All validation and casework lives here rather than in `PArray.__init__`, which
-  must stay free of logic because JAX calls it to rebuild the pytree on every
-  transformation boundary.
+  Eager entry point analogous to `jnp.array`. Accepts either a disk (`center`
+  and non-negative `radius`) or its stored base-p fields (`unit`, `valuation`,
+  `log_radius`), and stores canonical `unit`, `valuation`, and `log_radius`
+  fields on the returned PArray.
 
   Supported invocation modes:
     1. From an integer center:
@@ -221,35 +274,39 @@ def array(
        `array(radius=None, *, p, log_radius=None, unit=..., valuation=...)`
 
   Args:
-    center: Integer center of the disk, u * p^v. If provided, unit and valuation
-      are computed automatically via `decompose(center, p)`.
-    radius: Non-negative radius r = p^log_radius of the disk. Mutually exclusive
-      with `log_radius`. Converted internally to `log_radius`.
-    p: Prime base p (must be a prime integer >= 2).
-    log_radius: Log-radius of the disk (base p). Defaults to -inf (a strictly
-      p-adic point) if both `radius` and `log_radius` are omitted.
-    unit: Integer unit representative coprime to p (or 0 if center is 0). Must
-      be provided together with `valuation` when `center` is omitted. A Python
-      int or sequence takes the dtype of an array `valuation`; two arrays
-      promote to a common dtype. Coprimality is a precondition and is not
-      checked: a unit divisible by p still gives the right center, but
-        `valuation` then understates v_p(c) and `absolute` overstates |c|_p.
-    valuation: Exact p-adic valuation v_p(c) (or 0 if center is 0). Must be
-      provided together with `unit` when `center` is omitted. A Python int or
+    center: Integer center c = unit * p**valuation, factored on entry into
+      (`unit`, `valuation`).
+    radius: Non-negative disk radius r = p**log_radius (r >= 0). Mutually
+      exclusive with `log_radius`; converted to log_p(r) (-inf when r = 0).
+    p: Prime base (prime integer >= 2).
+    log_radius: Stored base-p log-radius log_p(r) (float32). Defaults to -inf
+      (an exact p-adic point, r = 0) when both `radius` and `log_radius` are
+      omitted.
+    unit: Stored base-p integer unit coprime to p (or 0 when center is 0).
+      Provided together with `valuation` when `center` is omitted. A Python int
+      or sequence takes the dtype of an array `valuation`; two arrays promote to
+      a common dtype. Coprimality is an unchecked precondition; a unit divisible
+      by p represents the same center, while `valuation` understates v_p(c) and
+      `ops.absolute` overstates |c|_p.
+    valuation: Stored p-adic valuation v_p(c) (pinned to 0 when `unit` is 0).
+      Provided together with `unit` when `center` is omitted. A Python int or
       sequence takes the dtype of an array `unit`.
 
   Returns:
-    A PArray in canonical (unit, valuation, log_radius) form.
+    A `PArray` in canonical form (see the `PArray` class docstring), with any
+    unit outside [-B, B] reduced modulo p**K and `log_radius` widened
+    accordingly.
 
   Raises:
     OverflowError: If a Python or NumPy integer `center`, `unit`, or `valuation`
       does not fit in the target signed integer dtype.
-    ValueError: If p is not prime, if both `radius` and `log_radius` are given,
-      if a Python int or float `radius` is negative, if the integer arguments
-      are not of signed integer dtype, or if neither `center` nor
-      `(unit, valuation)` is provided.
+    ValueError: If `p` is not prime, if both `radius` and `log_radius` are
+      given, if a Python int or float `radius` is negative, if the integer
+      arguments are not of signed integer dtype, if neither `center` nor
+      (`unit`, `valuation`) is provided, or if no base-p digit fits in the dtype
+      (p - 1 > iinfo(dtype).max).
   """
-  if p < 2 or not _is_prime(p):
+  if not _is_prime(p):
     raise ValueError(f'Prime base p must be a prime >= 2, got {p}.')
   if radius is not None and log_radius is not None:
     raise ValueError('Cannot specify both radius and log_radius.')
@@ -269,39 +326,45 @@ def array(
       v = _asarray_signed_int(valuation, 'valuation')
     dtype = jnp.result_type(u, v)
     u, v = u.astype(dtype), v.astype(dtype)
-    # Zero has no valuation; pin it to 0 so equal values compare equal.
-    v = jnp.broadcast_to(jnp.where(u == 0, 0, v), u.shape)
+    v = jnp.broadcast_to(v, u.shape)
   elif center is not None:
     c = _asarray_signed_int(center, 'center')
-    # Deferred to break the _array <-> ops cycle, as in the PArray operator
-    # methods above.
-    from padic_ml import ops  # pylint: disable=g-import-not-at-top
-
-    u, v = ops.decompose(c, p)
+    u, v = _numerics.decompose_int(c, p)
   else:
     raise ValueError('Either center or (unit, valuation) must be provided.')
 
   float_dtype = _LOG_RADIUS_DTYPE
   if log_radius is not None:
-    r = jnp.asarray(log_radius, dtype=float_dtype)
+    log_r = jnp.asarray(log_radius, dtype=float_dtype)
   elif radius is not None:
     # Check Python numeric scalars eagerly; for jax.Array inputs (including
     # under jax.jit), jnp.log maps negative radii to NaN.
     if isinstance(radius, (int, float)) and radius < 0:
       raise ValueError('Radius must be non-negative.')
-    rad = jnp.asarray(radius, dtype=float_dtype)
+    radius = jnp.asarray(radius, dtype=float_dtype)
     log_p = jnp.log(jnp.asarray(p, dtype=float_dtype))
-    r = jnp.where(
-        rad == 0,
+    log_r = jnp.where(
+        radius == 0,
         jnp.asarray(-jnp.inf, dtype=float_dtype),
-        jnp.log(rad) / log_p,
+        jnp.log(radius) / log_p,
     )
   else:
-    r = jnp.full(u.shape, -jnp.inf, dtype=float_dtype)
+    log_r = jnp.full(u.shape, -jnp.inf, dtype=float_dtype)
 
-  return PArray(
-      unit=u, valuation=v, log_radius=jnp.broadcast_to(r, u.shape), p=p
+  log_r = jnp.broadcast_to(log_r, u.shape)
+  info = pinfo(p, u.dtype)
+  # Compare against -info.bound and info.bound directly: abs(iinfo.min)
+  # overflows.
+  outside_bound = (u < -info.bound) | (u > info.bound)
+  log_r = jnp.where(
+      outside_bound,
+      _numerics.one_sided_max(log_r, -(v.astype(float_dtype) + info.digits)),
+      log_r,
   )
+  u = jnp.where(outside_bound, _numerics.mod_reduce(u, p, info.bound), u)
+  # Zero has no valuation; pin it to 0 so equal values compare equal.
+  v = jnp.where(u == 0, 0, v)
+  return PArray(unit=u, valuation=v, log_radius=log_r, p=p)
 
 
 def asarray(

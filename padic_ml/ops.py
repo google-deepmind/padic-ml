@@ -14,13 +14,13 @@
 
 """Functional arithmetic operations for PArray (Berkovich disk algebra)."""
 
-import functools
 import math
 
 import jax
 import jax.numpy as jnp
 import jaxtyping as jt
 from padic_ml import _array
+from padic_ml import _numerics
 
 IntOperand = _array.IntOperand
 PArray = _array.PArray
@@ -41,18 +41,13 @@ def absolute(x: jt.Shaped[PArray, '*N']) -> jt.Float[jax.Array, '*N']:
   overflows to inf where p**-v_p(c) or the radius leaves that dtype's range.
   """
   float_dtype = x.log_radius.dtype
-  p_float = jnp.asarray(x.p, dtype=float_dtype)
-  center_norm = jnp.where(
+  center_log_norm = jnp.where(
       x.unit == 0,
-      jnp.asarray(0.0, dtype=float_dtype),
-      p_float ** (-x.valuation.astype(float_dtype)),
+      jnp.asarray(-jnp.inf, dtype=float_dtype),
+      -x.valuation.astype(float_dtype),
   )
-  radius = jnp.where(
-      jnp.isneginf(x.log_radius),
-      jnp.asarray(0.0, dtype=float_dtype),
-      p_float**x.log_radius,
-  )
-  return jnp.maximum(center_norm, radius)
+  p_float = jnp.asarray(x.p, dtype=float_dtype)
+  return p_float ** _numerics.one_sided_max(center_log_norm, x.log_radius)
 
 
 @typed
@@ -87,42 +82,95 @@ def add(
   return _array.array(a.center + b, log_radius=a.log_radius, p=a.p)
 
 
+def _product_log_radius_terms(
+    a: PArray, b: PArray
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Log-radius terms (log_p(|c_1|_p r_2), log_p(|c_2|_p r_1), log_p(r_1 r_2)).
+
+  For disks D(c_1, r_1) and D(c_2, r_2) with r_i = p**log_r_i, the product disk
+  has radius max(|c_1|_p r_2, |c_2|_p r_1, r_1 r_2). A zero radius (`log_radius`
+  -inf) is an exact factor and +inf is the whole line. The term r_1 r_2 is 0
+  whenever either radius is 0, including against +inf (exact zero times the
+  whole line is exact zero, while a nonzero exact c_1 times the whole line
+  reaches +inf via |c_1|_p r_2); adding log radii directly would evaluate
+  -inf + inf = NaN.
+
+  Args:
+    a: First disk operand.
+    b: Second disk operand.
+
+  Returns:
+    Three float32 log-radius candidate arrays ready for `one_sided_max`.
+  """
+  float_dtype = a.log_radius.dtype
+  neg_inf = jnp.asarray(-jnp.inf, dtype=float_dtype)
+  log_r1, log_r2 = a.log_radius, b.log_radius
+  c1_r2 = jnp.where(
+      a.unit == 0, neg_inf, -a.valuation.astype(float_dtype) + log_r2
+  )
+  c2_r1 = jnp.where(
+      b.unit == 0, neg_inf, -b.valuation.astype(float_dtype) + log_r1
+  )
+  exact_times_line = ((log_r1 == -jnp.inf) & (log_r2 == jnp.inf)) | (
+      (log_r1 == jnp.inf) & (log_r2 == -jnp.inf)
+  )
+  zero = jnp.zeros((), dtype=float_dtype)
+  safe_r1 = jnp.where(exact_times_line, zero, log_r1)
+  safe_r2 = jnp.where(exact_times_line, zero, log_r2)
+  r1_r2 = jnp.where(exact_times_line, neg_inf, safe_r1 + safe_r2)
+  return c1_r2, c2_r1, r1_r2
+
+
 @typed
 def multiply(
     a: jt.Shaped[PArray, '*#N'],
     b: jt.Shaped[PArray, '*#N'] | IntOperand['*#N'],
 ) -> jt.Shaped[PArray, '*N']:
-  """Multiplicativity of seminorms on the Berkovich line.
+  """Multiplies two Berkovich disks on the affine line over Q_p.
 
-  A Python int `b` takes the dtype of `a`, as a weakly typed scalar does in
-  JAX.
+  Computes D(c_1, r_1) * D(c_2, r_2) = D(c_1 c_2, max(|c_1|_p r_2, |c_2|_p r_1,
+  r_1 r_2)). Unit products in [-B, B] (see `pinfo`) are exact; larger ones are
+  reduced modulo p**K and `log_radius` widens to at least -(valuation + K) in a
+  single `one_sided_max` pass so the disk still contains the exact product. If a
+  nonzero product's valuation leaves the integer dtype, `log_radius` is NaN.
+
+  A Python int `b` takes the dtype of `a`, as a weakly typed scalar does in JAX.
 
   Raises:
     OverflowError: If a Python int `b` does not fit in the dtype of `a`.
+    ValueError: If `a` and `b` have different prime bases.
   """
   if isinstance(b, int):
     b = jnp.asarray(b, dtype=a.dtype)
   b = _array.asarray(b, p=a.p)
-  new_unit = a.unit * b.unit
-  new_valuation = jnp.where(new_unit == 0, 0, a.valuation + b.valuation)
-
-  term_one = jnp.where(
-      a.unit == 0,
-      -jnp.inf,
-      -a.valuation.astype(b.log_radius.dtype) + b.log_radius,
+  dtype = jnp.result_type(a.unit, b.unit)
+  float_dtype = a.log_radius.dtype
+  u1, u2, v1, v2 = (
+      x.astype(dtype) for x in (a.unit, b.unit, a.valuation, b.valuation)
   )
-  term_two = jnp.where(
-      b.unit == 0,
-      -jnp.inf,
-      -b.valuation.astype(a.log_radius.dtype) + a.log_radius,
-  )
-  term_three = a.log_radius + b.log_radius
+  info = _array.pinfo(a.p, dtype)
+  iinfo = jnp.iinfo(dtype)
 
-  new_log_radius = jnp.maximum(jnp.maximum(term_one, term_two), term_three)
+  unit, reduced = _numerics.multiply_units(u1, u2, a.p)
+  zero_product = (u1 == 0) | (u2 == 0)
+  valuation_overflow = ~zero_product & (
+      ((v1 > 0) & (v2 > iinfo.max - v1)) | ((v1 < 0) & (v2 < iinfo.min - v1))
+  )
+  valuation = jnp.where(zero_product, 0, v1 + v2)
+
+  # Reducing the unit modulo p**K shifts the center by a multiple of
+  # p**(valuation + K).
+  reduction_log_radius = jnp.where(
+      reduced, -(valuation.astype(float_dtype) + info.digits), -jnp.inf
+  )
+  log_radius = _numerics.one_sided_max(
+      *_product_log_radius_terms(a, b), reduction_log_radius
+  )
+  log_radius = _numerics.mask_nan(valuation_overflow, log_radius)
   return PArray(
-      unit=new_unit,
-      valuation=new_valuation,
-      log_radius=new_log_radius,
+      unit=unit,
+      valuation=valuation,
+      log_radius=log_radius,
       p=a.p,
   )
 
@@ -135,33 +183,60 @@ def negative(a: jt.Shaped[PArray, '*N']) -> jt.Shaped[PArray, '*N']:
 
 @typed
 def power(a: jt.Shaped[PArray, '*N'], exponent: int) -> jt.Shaped[PArray, '*N']:
-  """Integer power on the Berkovich line via binomial expansion."""
+  """Non-negative integer power on the Berkovich line.
 
-  new_unit = a.unit**exponent
-  new_valuation = jnp.where(new_unit == 0, 0, a.valuation * exponent)
+  The center is computed with `multiply`, so it widens the same way when its
+  unit outgrows the dtype; `a**0` is exact 1 (preserving NaN `log_radius`).
 
-  terms_list = []
-  for k in range(1, exponent + 1):
-    comb, v_comb = math.comb(exponent, k), 0
+  Raises:
+    ValueError: If `exponent` is negative.
+  """
+  if exponent < 0:
+    raise ValueError(f'Negative exponents are not supported, got {exponent}.')
+  if exponent == 0:
+    return PArray(
+        unit=jnp.ones_like(a.unit),
+        valuation=jnp.zeros_like(a.valuation),
+        log_radius=jnp.where(jnp.isnan(a.log_radius), a.log_radius, -jnp.inf),
+        p=a.p,
+    )
+
+  base = PArray(
+      unit=a.unit,
+      valuation=a.valuation,
+      log_radius=jnp.full_like(a.log_radius, -jnp.inf),
+      p=a.p,
+  )
+  # Initialize center on the first set bit of exponent to avoid an identity
+  # multiply by 1.
+  center, remaining = None, exponent
+  while remaining:
+    if remaining & 1:
+      center = base if center is None else multiply(center, base)
+    remaining >>= 1
+    if remaining:
+      base = multiply(base, base)
+  assert center is not None
+
+  valuation = a.valuation.astype(a.log_radius.dtype)
+  terms_list = [center.log_radius]
+  for j in range(1, exponent + 1):
+    # Factor in Python ints: comb(exponent, j) can exceed a.dtype.
+    comb, v_comb = math.comb(exponent, j), 0
     while comb % a.p == 0:
       comb //= a.p
       v_comb += 1
-    is_zero_term = (a.unit == 0) & (k < exponent)
-    v_term = v_comb + (exponent - k) * a.valuation
-    term_log_radius = jnp.where(
-        is_zero_term,
-        -jnp.inf,
-        -v_term.astype(a.log_radius.dtype) + k * a.log_radius,
+    v_term = v_comb + (exponent - j) * valuation
+    is_zero_term = (a.unit == 0) & (j < exponent)
+    terms_list.append(
+        jnp.where(is_zero_term, -jnp.inf, -v_term + j * a.log_radius)
     )
-    terms_list.append(term_log_radius)
-
-  terms_stacked = jnp.stack(terms_list, axis=0)
-  new_log_radius = jnp.max(terms_stacked, axis=0)
+  log_radius = _numerics.one_sided_max(*terms_list)
 
   return PArray(
-      unit=new_unit,
-      valuation=new_valuation,
-      log_radius=new_log_radius,
+      unit=center.unit,
+      valuation=center.valuation,
+      log_radius=log_radius,
       p=a.p,
   )
 
@@ -178,74 +253,6 @@ def subtract(
 # ---------------------------------------------------------------------------
 # Non-PArray utility functions
 # ---------------------------------------------------------------------------
-
-
-@functools.cache
-def _max_valuation(p: int, dtype: jnp.dtype) -> int:
-  """Maximum p-adic valuation representable by an integer dtype.
-
-  The bound is set by the largest magnitude in range, which for a signed
-  dtype is its minimum: -2**31 fits in int32 but 2**31 does not.
-
-  Args:
-    p: Prime base.
-    dtype: Integer dtype whose range bounds the valuation.
-
-  Returns:
-    The largest v such that p**v or -p**v is representable in `dtype`.
-  """
-  limits = jnp.iinfo(dtype)
-  v, n = 0, max(abs(limits.min), limits.max)
-  # Integer division rather than math.log, which can round past a power of p.
-  while n >= p:
-    n //= p
-    v += 1
-  return v
-
-
-@typed
-def decompose(
-    x: IntOperand['*N'],
-    p: int,
-) -> tuple[jt.Int[jt.Array, '*N'], jt.Int[jt.Array, '*N']]:
-  """Decomposes an integer array into canonical (unit, valuation) pair.
-
-  For each element, factors x = u * p^v such that p does not divide u
-  (or u = 0, v = 0 if x = 0).
-
-  Divides out p**s for s running over the powers of two from the largest one
-  not above the maximum valuation max_v of the dtype down to 1, so every
-  valuation in [0, max_v] is reached in at most log2(max_v) + 1 element-wise
-  steps in the input dtype.
-
-  Returns:
-    (unit, valuation): unit tensor u in Z and int valuation tensor v in Z.
-  """
-  x_arr = jnp.asarray(x)
-  is_zero = x_arr == 0
-  # Zero is divisible by every power of p and would accumulate the full
-  # valuation; replacing it by 1 keeps its lanes inert until the final mask.
-  # Divide signed values directly: abs(minimum signed integer) overflows.
-  curr_x = jnp.where(is_zero, 1, x_arr)
-  val = jnp.zeros_like(x_arr)
-
-  max_v = _max_valuation(p, x_arr.dtype)
-  step = 1 << (max_v.bit_length() - 1) if max_v else 0
-  # For odd p, p**step <= p**max_v fits by definition of max_v. For p = 2,
-  # max_v = bits - 1 is never a power of two, so step <= bits / 2 and 2**step
-  # fits as well.
-  assert p**step <= jnp.iinfo(x_arr.dtype).max, (p, step, x_arr.dtype)
-  while step:
-    p_step = p**step
-    divisible = (curr_x % p_step) == 0
-    curr_x = jnp.where(divisible, curr_x // p_step, curr_x)
-    val = jnp.where(divisible, val + step, val)
-    step >>= 1
-
-  # Division already preserves the sign; canonicalize zeros to (u=0, v=0).
-  unit = jnp.where(is_zero, 0, curr_x)
-  valuation = jnp.where(is_zero, 0, val)
-  return unit, valuation
 
 
 @typed

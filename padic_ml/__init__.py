@@ -20,12 +20,16 @@ from padic_ml import ops
 __version__ = '0.0.1'
 
 PArray = _array.PArray
+PInfo = _array.PInfo
 array = _array.array
 asarray = _array.asarray
+pinfo = _array.pinfo
 
 __all__ = [
     'PArray',
+    'PInfo',
     'array',
     'asarray',
     'ops',
+    'pinfo',
 ]

@@ -18,6 +18,7 @@ import jax
 import jax.numpy as jnp
 import jaxtyping as jt
 import numpy as np
+import padic_ml as pml
 from padic_ml import _array
 
 # Integer dtypes available in this run, as in JAX's own test suite: int64 only
@@ -29,17 +30,48 @@ INT_DTYPES = tuple(
     if jax.dtypes.canonicalize_dtype(d) == jnp.dtype(d)
 )
 
+# Largest integer K with p**K - 1 <= iinfo(dtype).max, by (p, dtype).
+_DIGITS = {
+    2: {jnp.int8: 7, jnp.int16: 15, jnp.int32: 31, jnp.int64: 63},
+    3: {jnp.int8: 4, jnp.int16: 9, jnp.int32: 19, jnp.int64: 39},
+    5: {jnp.int8: 3, jnp.int16: 6, jnp.int32: 13, jnp.int64: 27},
+    7: {jnp.int8: 2, jnp.int16: 5, jnp.int32: 11, jnp.int64: 22},
+    13: {jnp.int8: 1, jnp.int16: 4, jnp.int32: 8, jnp.int64: 17},
+}
+
 
 class PArrayTest(parameterized.TestCase):
   """PArray methods that are stubs in _array.py are tested in ops_test.py."""
+
+  @parameterized.product(dtype=INT_DTYPES, p=(2, 3, 5, 7, 13))
+  def test_pinfo(self, dtype, p):
+    k = _DIGITS[p][dtype]
+    info = _array.pinfo(p, dtype)
+    self.assertIsInstance(info, pml.PInfo)
+    self.assertEqual(info, pml.pinfo(p, dtype))
+    self.assertEqual(info.p, p)
+    self.assertEqual(info.dtype, jnp.dtype(dtype))
+    self.assertEqual(info.digits, k)
+    self.assertEqual(info.bound, p**k - 1)
+
+  def test_pinfo_rejects_invalid_inputs(self):
+    # No base-131 digit fits in int8 (131 - 1 > 127).
+    with self.assertRaises(ValueError):
+      _array.pinfo(131, jnp.int8)
+    for bad_p in (-3, 0, 1, 4, 9):
+      with self.assertRaises(ValueError):
+        _array.pinfo(bad_p, jnp.int32)
+    for bad_dtype in (jnp.bool_, jnp.uint8, jnp.uint32, jnp.float32):
+      with self.assertRaises(ValueError):
+        _array.pinfo(3, bad_dtype)
 
   @parameterized.parameters(*INT_DTYPES)
   def test_log_radius_dtype_ignores_unit_dtype(self, dtype):
     x = _array.array(jnp.array([1, 2], dtype=dtype), p=3)
     self.assertEqual(x.dtype, jnp.dtype(dtype))
-    self.assertEqual(x.log_radius.dtype, _array._LOG_RADIUS_DTYPE)
+    self.assertEqual(x.log_radius.dtype, jnp.float32)
     disk = _array.array(jnp.array([1, 2], dtype=dtype), log_radius=-2.0, p=3)
-    self.assertEqual(disk.log_radius.dtype, _array._LOG_RADIUS_DTYPE)
+    self.assertEqual(disk.log_radius.dtype, jnp.float32)
 
   def test_init(self):
     # Default log_radius is -inf
@@ -147,6 +179,9 @@ class PArrayTest(parameterized.TestCase):
     # Raising ValueError when radius is negative
     with self.assertRaises(ValueError):
       _array.array(5, -1.0, p=3)
+    # Raising ValueError when no base-p digit fits in int8 (131 - 1 > 127)
+    with self.assertRaises(ValueError):
+      _array.array(jnp.int8(1), p=131)
 
   def test_asarray(self):
     # Idempotent on PArray inputs
@@ -158,6 +193,62 @@ class PArrayTest(parameterized.TestCase):
     # Rejects a prime-base mismatch
     with self.assertRaises(ValueError):
       _array.asarray(x, p=5)
+
+  @parameterized.parameters(*INT_DTYPES)
+  def test_outside_bound_reduces_unit_mod_p_to_k(self, dtype):
+    # With M = 3**K and B = M - 1, center B has unit B and center M = 1 * 3**K
+    # has unit 1, so both stay exact. M + 1 and -(M + 1) have |unit| > B and
+    # reduce modulo M to 1 and B with radius 3**-K.
+    k = _DIGITS[3][dtype]
+    m = 3**k
+    x = _array.array(jnp.asarray([m - 1, m, m + 1, -(m + 1)], dtype=dtype), p=3)
+    np.testing.assert_array_equal(x.unit, [m - 1, 1, 1, m - 1])
+    np.testing.assert_array_equal(x.valuation, [0, k, 0, 0])
+    np.testing.assert_array_equal(x.log_radius, [-jnp.inf, -jnp.inf, -k, -k])
+
+  @parameterized.parameters(*INT_DTYPES)
+  def test_outside_bound_widens_log_radius(self, dtype):
+    k = _DIGITS[3][dtype]
+    m = 3**k
+    # Reducing modulo 3**K sets log_radius to max(log_radius, -(v + K)).
+    x = _array.array(
+        unit=jnp.asarray([m + 1, m + 1], dtype=dtype),
+        valuation=2,
+        log_radius=[-(k + 3), -1],
+        p=3,
+    )
+    np.testing.assert_array_equal(x.unit, [1, 1])
+    np.testing.assert_array_equal(x.valuation, [2, 2])
+    np.testing.assert_array_equal(x.log_radius, [-(k + 2), -1])
+
+  @parameterized.product(dtype=INT_DTYPES, p=(2, 3, 13))
+  def test_unit_reduction_at_dtype_limits(self, dtype, p):
+    k = _DIGITS[p][dtype]
+    modulus = p**k
+    bound = modulus - 1
+    info = np.iinfo(dtype)
+
+    # Probe around 0, ±bound, and the signed dtype endpoints, filtering to
+    # in-range values that satisfy unit's coprimality precondition.
+    candidates = (
+        *(info.min, info.min + 1, -bound - 2, -bound - 1, -bound, -1, 0, 1),
+        *(bound - 1, bound, bound + 1, bound + 2, info.max - 1, info.max),
+    )
+    values = sorted({
+        x
+        for x in candidates
+        if info.min <= x <= info.max and (x == 0 or x % p != 0)
+    })
+
+    result = _array.array(
+        unit=jnp.asarray(values, dtype=dtype), valuation=0, p=p
+    )
+
+    self.assertEqual(result.dtype, dtype)
+    expected_units = [x if abs(x) <= bound else x % modulus for x in values]
+    expected_radii = [-np.inf if abs(x) <= bound else -k for x in values]
+    np.testing.assert_array_equal(result.unit, expected_units)
+    np.testing.assert_array_equal(result.log_radius, expected_radii)
 
   @parameterized.parameters(*INT_DTYPES)
   def test_python_int_unit_or_valuation_takes_the_other_dtype(self, dtype):
@@ -178,7 +269,7 @@ class PArrayTest(parameterized.TestCase):
     )
     self.assertEqual(x.unit.dtype, jnp.int16)
     self.assertEqual(x.valuation.dtype, jnp.int16)
-    self.assertEqual(int(x.valuation), 300)
+    self.assertEqual(x.valuation, 300)
 
 
 class HostIntInputTest(parameterized.TestCase):
@@ -198,7 +289,7 @@ class HostIntInputTest(parameterized.TestCase):
     if jax.config.jax_enable_x64:
       x = construct(value)
       self.assertEqual(x.dtype, jnp.int64)
-      self.assertEqual(int(x.center.item()), value)
+      self.assertEqual(x.center.item(), value)
     else:
       with self.assertRaises(OverflowError):
         construct(value)
