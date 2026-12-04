@@ -15,6 +15,7 @@
 """padic_ml: continuous p-adic optimization on Berkovich spaces."""
 
 from padic_ml import _array
+from padic_ml import losses
 from padic_ml import ops
 
 __version__ = '0.0.1'
@@ -30,6 +31,7 @@ __all__ = [
     'PInfo',
     'array',
     'asarray',
+    'losses',
     'ops',
     'pinfo',
 ]
