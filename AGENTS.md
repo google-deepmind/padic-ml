@@ -44,3 +44,17 @@ Type Checking:
 
 - Decorate functions with `_array.typed` to check their jaxtyping annotations at
   runtime. Annotate operands that broadcast with `*#N` and results with `*N`.
+
+Testing:
+
+- Name each test after the single behavior it checks rather than combining
+  unrelated checks (e.g. values, JVP ties, and jaxpr structure) in one method.
+- Compute expected values independently of the code under test (using literals
+  or a brief math expression, not the implementation's own formula or `pinfo`),
+  and omit tests that only check constants such as `__all__`.
+
+Compiled Loops:
+
+- Define `jax.lax.scan` and `fori_loop` bodies in module-level `@jax.jit`
+  helpers rather than nested closures; eager calls otherwise recompile a fresh
+  XLA program on every invocation.

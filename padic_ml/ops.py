@@ -18,8 +18,10 @@ Operations are branch-free with respect to operand values so that they compose
 with `jax.jit`, `jax.vmap`, and other JAX transformations.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import math
+import operator
+from typing import SupportsIndex
 
 import jax
 import jax.numpy as jnp
@@ -30,6 +32,24 @@ from padic_ml import _numerics
 IntOperand = _array.IntOperand
 PArray = _array.PArray
 typed = _array.typed
+
+__all__ = [
+    'absolute',
+    'add',
+    'concatenate',
+    'ispadic',
+    'matmul',
+    'multiply',
+    'negative',
+    'power',
+    'reshape',
+    'stack',
+    'subtract',
+    'sum',
+    'to_expansion',
+    'transpose',
+    'where',
+]
 
 
 @typed
@@ -316,12 +336,7 @@ def power(a: jt.Shaped[PArray, '*N'], exponent: int) -> jt.Shaped[PArray, '*N']:
         p=a.p,
     )
 
-  base = PArray(
-      unit=a.unit,
-      valuation=a.valuation,
-      log_radius=jnp.full_like(a.log_radius, -jnp.inf),
-      p=a.p,
-  )
+  base = _to_exact_points(a)
   # Initialize center on the first set bit of exponent to avoid an identity
   # multiply by 1.
   center, remaining = None, exponent
@@ -374,6 +389,379 @@ def subtract(
   # lies in [-B, B] and negates exactly.
   _, (a, b) = _coerce_parrays((a, b), 'subtract')
   return add(a, negative(b))
+
+
+def _require_int(value: SupportsIndex, name: str) -> int:
+  """Converts `value` to an int index, rejecting booleans."""
+  if isinstance(value, bool):
+    raise TypeError(f'{name} must be an integer, got {value!r}.')
+  return operator.index(value)
+
+
+def _map_fields(x: PArray, fn: Callable[[jax.Array], jax.Array]) -> PArray:
+  """Applies `fn` to each array field of `x`, preserving `p`."""
+  return PArray(
+      unit=fn(x.unit),
+      valuation=fn(x.valuation),
+      log_radius=fn(x.log_radius),
+      p=x.p,
+  )
+
+
+def _to_exact_points(x: PArray) -> PArray:
+  """Returns `x` with all radii set to zero (-inf log-radius)."""
+  return PArray(
+      unit=x.unit,
+      valuation=x.valuation,
+      log_radius=jnp.full_like(x.log_radius, -jnp.inf),
+      p=x.p,
+  )
+
+
+def _exact_zeros(shape: tuple[int, ...], like: PArray) -> PArray:
+  """Returns exact 0 of `shape` with the dtypes and prime of `like`."""
+  zeros = jnp.zeros(shape, dtype=like.dtype)
+  return PArray(
+      unit=zeros,
+      valuation=zeros,
+      log_radius=jnp.full(shape, -jnp.inf, dtype=like.log_radius.dtype),
+      p=like.p,
+  )
+
+
+def _normalize_axes(
+    axis: SupportsIndex | Sequence[SupportsIndex] | None, ndim: int
+) -> tuple[int, ...]:
+  """Normalizes `axis` to a sorted tuple of non-negative axis indices."""
+  if axis is None:
+    return tuple(range(ndim))
+  if isinstance(axis, (str, bytes)):
+    raise TypeError(
+        f'Axis must be an integer or sequence of integers, got {axis!r}.'
+    )
+  raw = tuple(axis) if isinstance(axis, Sequence) else (axis,)
+  axes = []
+  for ax in raw:
+    idx = _require_int(ax, 'Axis')
+    norm = idx + ndim if idx < 0 else idx
+    if not 0 <= norm < ndim:
+      raise ValueError(
+          f'Axis {idx} is out of bounds for array of dimension {ndim}.'
+      )
+    if norm in axes:
+      raise ValueError(f'Duplicate axis {idx}.')
+    axes.append(norm)
+  return tuple(sorted(axes))
+
+
+# Scan along axis 0 so compiled graph size does not grow with axis length.
+# Callers pass exact-point inputs so input log_radius stays out of scan
+# while any radius widening or NaN from add and multiply still propagates.
+@jax.jit
+def _sum_centers(x: PArray) -> PArray:
+  """Adds exact-point disks along axis 0 (length >= 1)."""
+
+  def step(total: PArray, term: PArray):
+    return add(total, term), None
+
+  total, _ = jax.lax.scan(step, x[0], x[1:])
+  return total
+
+
+@typed
+def sum(  # pylint: disable=redefined-builtin
+    x: jt.Shaped[PArray, '*N'],
+    axis: SupportsIndex | Sequence[SupportsIndex] | None = None,
+    keepdims: bool = False,
+) -> jt.Shaped[PArray, '...']:
+  """Sums disks along `axis` on the Berkovich line.
+
+  The sum of D(c_i, r_i) is D(sum_i c_i, max_i r_i). Centers are added as in
+  `add`: a unit leaving [-B, B] is reduced modulo p**K and widens `log_radius`,
+  and a valuation leaving the integer dtype makes `log_radius` NaN. Where
+  several r_i tie for the maximum, the forward-mode derivative of `log_radius`
+  is the largest tangent among them. Summing over an empty axis gives exact 0.
+
+  Args:
+    x: Input PArray.
+    axis: Axis or axes along which to sum. `None` sums over all axes.
+    keepdims: If True, reduced axes are retained with size 1.
+
+  Returns:
+    A PArray with the reduced shape (or with size-1 reduced axes if
+    `keepdims` is True).
+
+  Raises:
+    TypeError: If an axis is a bool or not an integer.
+    ValueError: If an axis is out of bounds or repeated.
+  """
+  axes = _normalize_axes(axis, x.ndim)
+  if not axes:
+    return x
+
+  kept_shape = tuple(n for i, n in enumerate(x.shape) if i not in axes)
+  out_shape = (
+      tuple(1 if i in axes else n for i, n in enumerate(x.shape))
+      if keepdims
+      else kept_shape
+  )
+  reduce_size = math.prod(x.shape[i] for i in axes)
+  if reduce_size == 0:
+    return _exact_zeros(out_shape, x)
+
+  # Move the reduced axes to the front and flatten them into axis 0.
+  def flatten(a: jax.Array) -> jax.Array:
+    front = jnp.moveaxis(a, axes, tuple(range(len(axes))))
+    return front.reshape((reduce_size,) + kept_shape)
+
+  centers = _sum_centers(_map_fields(_to_exact_points(x), flatten))
+  log_radius = _numerics.one_sided_max(
+      _numerics.one_sided_max_reduce(x.log_radius, axes), centers.log_radius
+  )
+  return PArray(
+      unit=centers.unit.reshape(out_shape),
+      valuation=centers.valuation.reshape(out_shape),
+      log_radius=log_radius.reshape(out_shape),
+      p=x.p,
+  )
+
+
+@jax.jit
+def _matmul_centers(a: PArray, b: PArray) -> PArray:
+  """Adds exact-point products a[k] * b[k] along axis 0 (length >= 1)."""
+
+  def step(total: PArray, terms: tuple[PArray, PArray]):
+    return add(total, multiply(*terms)), None
+
+  total, _ = jax.lax.scan(step, multiply(a[0], b[0]), (a[1:], b[1:]))
+  return total
+
+
+# Caps the temporary (..., m, chunk, n) broadcast array at 32x the output size
+# instead of k times (when k > 32); unrolls ceil(k / 32) chunks. 32 has not
+# been tuned.
+_MATMUL_LOG_RADIUS_CHUNK = 32
+
+
+@typed
+def matmul(
+    a: jt.Shaped[PArray, '...'] | IntOperand['...'],
+    b: jt.Shaped[PArray, '...'] | IntOperand['...'],
+) -> jt.Shaped[PArray, '...']:
+  """Matrix product on the Berkovich line with `jnp.matmul` shape semantics.
+
+  Each output entry is sum_k a_ik * b_kj computed as in `multiply` and `add`:
+  its radius is the maximum over k of the product radii, a unit leaving
+  [-B, B] is reduced modulo p**K and widens `log_radius`, and a valuation
+  leaving the integer dtype makes `log_radius` NaN. Where several candidates tie
+  for the maximum radius, the forward-mode derivative of `log_radius` is the
+  largest tangent among them. Either operand may be a signed integer array or a
+  `PArray`, with at least one `PArray`; integer operands are converted as in
+  `add`.
+
+  Raises:
+    ValueError: If neither operand is a `PArray`, if prime bases differ, if
+      either operand is 0-D, or if contraction or batch shapes are incompatible.
+  """
+  p, (a, b) = _coerce_parrays((a, b), 'matmul')
+  a_ndim = a.ndim
+  b_ndim = b.ndim
+  if a_ndim == 0 or b_ndim == 0:
+    raise ValueError(
+        f'matmul requires at least 1D operands, got {a_ndim}D and {b_ndim}D.'
+    )
+
+  a_contract = a.shape[-1]
+  b_contract = b.shape[0] if b_ndim == 1 else b.shape[-2]
+  if a_contract != b_contract:
+    raise ValueError(
+        f'matmul contraction dimensions do not match: {a.shape} and {b.shape}.'
+    )
+
+  a_2d = _map_fields(a, lambda x: x[None, :]) if a_ndim == 1 else a
+  b_2d = _map_fields(b, lambda x: x[:, None]) if b_ndim == 1 else b
+  batch_shape = jnp.broadcast_shapes(a_2d.shape[:-2], b_2d.shape[:-2])
+  contract_size = a_2d.shape[-1]
+
+  if contract_size == 0:
+    out_2d_shape = batch_shape + (a_2d.shape[-2], b_2d.shape[-1])
+    out_2d = _exact_zeros(out_2d_shape, a)
+  else:
+    # Move k to axis 0, giving a terms of shape (k, ..., m, 1) and b terms of
+    # shape (k, ..., 1, n) that broadcast to (..., m, n). The terms are exact
+    # points at the centers.
+    centers = _matmul_centers(
+        _map_fields(
+            _to_exact_points(a_2d), lambda x: jnp.moveaxis(x, -1, 0)[..., None]
+        ),
+        _map_fields(
+            _to_exact_points(b_2d),
+            lambda x: jnp.moveaxis(x, -2, 0)[..., None, :],
+        ),
+    )
+
+    max_log_r = centers.log_radius
+    for start in range(0, contract_size, _MATMUL_LOG_RADIUS_CHUNK):
+      end = min(start + _MATMUL_LOG_RADIUS_CHUNK, contract_size)
+      a_chunk = _map_fields(
+          a_2d, lambda x, s=start, e=end: x[..., :, s:e, None]
+      )
+      b_chunk = _map_fields(
+          b_2d, lambda x, s=start, e=end: x[..., None, s:e, :]
+      )
+      prod_log_r = _numerics.one_sided_max(
+          *_product_log_radius_terms(a_chunk, b_chunk)
+      )
+      chunk_log_r = _numerics.one_sided_max_reduce(prod_log_r, axis=-2)
+      max_log_r = _numerics.one_sided_max(max_log_r, chunk_log_r)
+
+    out_2d = PArray(
+        unit=centers.unit,
+        valuation=centers.valuation,
+        log_radius=max_log_r,
+        p=p,
+    )
+
+  squeeze_axes = (-2,) * (a_ndim == 1) + (-1,) * (b_ndim == 1)
+  if squeeze_axes:
+    return _map_fields(out_2d, lambda x: jnp.squeeze(x, axis=squeeze_axes))
+  return out_2d
+
+
+@typed
+def where(
+    cond: jt.Bool[jt.Array, '*#N'] | IntOperand['*#N'],
+    a: jt.Shaped[PArray, '*#N'] | IntOperand['*#N'],
+    b: jt.Shaped[PArray, '*#N'] | IntOperand['*#N'],
+) -> jt.Shaped[PArray, '*N']:
+  """Selects elementwise from `a` where `cond` is nonzero, else from `b`.
+
+  `cond` may be a boolean or integer array. All fields (`unit`, `valuation`,
+  `log_radius`) are selected together with NumPy/JAX broadcasting. At least one
+  branch must be a `PArray`, and any two `PArray` branches must share the same
+  prime base `p`. Integer branches are converted as in `add`.
+
+  Raises:
+    OverflowError: If an eager Python int branch does not fit in the target
+      dtype (under `jax.jit`, a weakly typed integer tracer wider than the
+      target dtype is reduced modulo p**K and widens `log_radius`).
+    ValueError: If neither branch is a `PArray` or if prime bases differ.
+  """
+  p, (a, b) = _coerce_parrays((a, b), 'where')
+  cond_arr = jnp.asarray(cond, dtype=bool)
+  return PArray(
+      unit=jnp.where(cond_arr, a.unit, b.unit),
+      valuation=jnp.where(cond_arr, a.valuation, b.valuation),
+      log_radius=jnp.where(cond_arr, a.log_radius, b.log_radius),
+      p=p,
+  )
+
+
+def _join_parrays(
+    arrays: Sequence[jt.Shaped[PArray, '...'] | IntOperand['...']],
+    op_name: str,
+    join_fn: Callable[[Sequence[jax.Array]], jax.Array],
+) -> PArray:
+  """Coerces operands to a common prime and dtype, then joins their fields."""
+  p, parrays = _coerce_parrays(arrays, op_name)
+  return PArray(
+      unit=join_fn([a.unit for a in parrays]),
+      valuation=join_fn([a.valuation for a in parrays]),
+      log_radius=join_fn([a.log_radius for a in parrays]),
+      p=p,
+  )
+
+
+@typed
+def concatenate(
+    arrays: Sequence[jt.Shaped[PArray, '...'] | IntOperand['...']],
+    axis: SupportsIndex | None = 0,
+) -> jt.Shaped[PArray, '...']:
+  """Joins a sequence of PArrays (or integers) along an existing axis.
+
+  At least one element must be a `PArray`, and all `PArray` elements must share
+  the same prime base `p`. Integer elements are converted as in `add`. When
+  `axis=None`, inputs are flattened before joining.
+
+  Raises:
+    OverflowError: If an eager Python int element does not fit in the target
+      dtype (under `jax.jit`, a weakly typed integer tracer wider than the
+      target dtype is reduced modulo p**K and widens `log_radius`).
+    TypeError: If `axis` is neither an integer nor `None`, or if operand shapes
+      do not match along non-concatenation dimensions.
+    ValueError: If `arrays` is empty, if no element is a `PArray`, if prime
+      bases differ, if concatenating 0-D arrays with `axis` not `None`, or if
+      `axis` is out of bounds.
+  """
+  if not arrays:
+    raise ValueError('Need at least one array to concatenate.')
+  axis_idx = None if axis is None else _require_int(axis, 'Axis')
+  return _join_parrays(
+      arrays,
+      'concatenate',
+      lambda xs: jnp.concatenate(xs, axis=axis_idx),
+  )
+
+
+@typed
+def stack(
+    arrays: Sequence[jt.Shaped[PArray, '...'] | IntOperand['...']],
+    axis: SupportsIndex = 0,
+) -> jt.Shaped[PArray, '...']:
+  """Joins a sequence of same-shape PArrays (or integers) along a new axis.
+
+  At least one element must be a `PArray`, and all `PArray` elements must share
+  the same prime base `p`. Integer elements are converted as in `add`.
+
+  Raises:
+    OverflowError: If an eager Python int element does not fit in the target
+      dtype (under `jax.jit`, a weakly typed integer tracer wider than the
+      target dtype is reduced modulo p**K and widens `log_radius`).
+    TypeError: If `axis` is not an integer.
+    ValueError: If `arrays` is empty, if no element is a `PArray`, if prime
+      bases differ, if shapes do not match, or if `axis` is out of bounds.
+  """
+  if not arrays:
+    raise ValueError('Need at least one array to stack.')
+  axis_idx = _require_int(axis, 'Axis')
+  return _join_parrays(
+      arrays,
+      'stack',
+      lambda xs: jnp.stack(xs, axis=axis_idx),
+  )
+
+
+@typed
+def reshape(
+    x: jt.Shaped[PArray, '*N'],
+    shape: SupportsIndex | Sequence[SupportsIndex],
+) -> jt.Shaped[PArray, '...']:
+  """Returns a PArray with the same elements and the requested shape.
+
+  `shape` is an int or a sequence of ints, as in `jnp.reshape`; one entry may
+  be -1, which is inferred from the size of `x`.
+  """
+  if isinstance(shape, (str, bytes)):
+    raise TypeError(
+        f'Shape must be an integer or sequence of integers, got {shape!r}.'
+    )
+  dims = shape if isinstance(shape, Sequence) else (shape,)
+  target_shape = tuple(_require_int(dim, 'Shape dimension') for dim in dims)
+  return _map_fields(x, lambda a: jnp.reshape(a, target_shape))
+
+
+@typed
+def transpose(
+    x: jt.Shaped[PArray, '*N'],
+    axes: Sequence[SupportsIndex] | None = None,
+) -> jt.Shaped[PArray, '...']:
+  """Permutes PArray axes (reversing all axes when `axes=None`)."""
+  if isinstance(axes, (str, bytes)):
+    raise TypeError(f'Axes must be a sequence of integers, got {axes!r}.')
+  perm = (
+      None if axes is None else tuple(_require_int(ax, 'Axis') for ax in axes)
+  )
+  return _map_fields(x, lambda a: jnp.transpose(a, perm))
 
 
 # ---------------------------------------------------------------------------

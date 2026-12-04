@@ -14,6 +14,7 @@
 
 """Unit tests for PArray and p-adic operations in ops module."""
 
+import itertools
 import math
 
 from absl.testing import absltest
@@ -291,6 +292,15 @@ class OpsTest(absltest.TestCase):
       # 9 K = K: radius |9|_3 * inf = inf.
       f = a * b
       np.testing.assert_array_equal(f.log_radius, np.inf)
+    # matmul takes the same radius rule: [0, 9] @ [K, 1] = 0 K + 9 = 9 exact.
+    row = pml.array(jnp.asarray([[0, 9]]), p=3)
+    column = pml.array(
+        jnp.asarray([[0], [1]]), log_radius=[[jnp.inf], [-jnp.inf]], p=3
+    )
+    f = ops.matmul(row, column)
+    np.testing.assert_array_equal(f.unit, [[1]])
+    np.testing.assert_array_equal(f.valuation, [[2]])
+    np.testing.assert_array_equal(f.log_radius, [[-np.inf]])
     # A finite-radius disk times the whole line is the whole line even when its
     # center is 0 (3**-1 * inf = inf).
     f = pml.array(0, log_radius=-1.0, p=3) * line
@@ -432,6 +442,15 @@ INT_DTYPES = tuple(
     d
     for d in (jnp.int8, jnp.int16, jnp.int32, jnp.int64)
     if jax.dtypes.canonicalize_dtype(d) == jnp.dtype(d)
+)
+# Value tests run at the default widths (int32, and int64 under x64); limit
+# tests run at the narrowest and widest dtypes.
+_DEFAULT_DTYPES = (
+    (jnp.int32, jnp.int64) if jax.config.jax_enable_x64 else (jnp.int32,)
+)
+_BOUND_DTYPES = (
+    jnp.int8,
+    jnp.int64 if jax.config.jax_enable_x64 else jnp.int32,
 )
 
 
@@ -748,7 +767,9 @@ class IntOperandTest(parameterized.TestCase):
         op(x, operand)
 
 
-# Every public op, with a case for each static branch.
+# Every public op, with a case for each static branch. JitTest runs each entry
+# under jax.jit and jax.vmap, checks that the results match eager, and checks
+# that every traced dtype is x.dtype, float32, or bool.
 _OP_CASES = (
     ('array', lambda x: pml.array(x.center, log_radius=x.log_radius, p=x.p)),
     (
@@ -771,6 +792,52 @@ _OP_CASES = (
     ('power_1', lambda x: x**1),
     ('power_2', lambda x: x**2),
     ('power_3', lambda x: x**3),
+    # The cases below act on trailing axes only, so that vmap over the
+    # leading axis gives the same result as the unbatched call.
+    ('sum', lambda x: ops.sum(ops.stack([x, x, -x], axis=-1), axis=-1)),
+    (
+        'sum_keepdims',
+        lambda x: ops.sum(ops.stack([x, x], axis=-1), axis=-1, keepdims=True),
+    ),
+    (
+        'sum_multi_axis',
+        lambda x: ops.sum(ops.stack([x, x], axis=-1)[..., None], axis=(-2, -1)),
+    ),
+    ('sum_size_1_axis', lambda x: ops.sum(x[..., None], axis=-1)),
+    ('sum_no_axes', lambda x: ops.sum(x, axis=())),
+    (
+        'matmul',
+        lambda x: ops.matmul(
+            ops.stack([x, x], axis=-1)[..., None, :],
+            ops.stack([x, -x], axis=-1)[..., :, None],
+        ),
+    ),
+    (
+        'matmul_int',
+        lambda x: ops.stack([x, x], axis=-1) @ jnp.asarray([1, 2], x.dtype),
+    ),
+    (
+        'rmatmul_int',
+        lambda x: jnp.asarray([1, 2], x.dtype)
+        @ ops.stack([x, x], axis=-1)[..., None],
+    ),
+    ('where', lambda x: ops.where(x.unit > 1, x, -x)),
+    ('where_int', lambda x: ops.where(x.unit > 0, x, 7)),
+    (
+        'concatenate',
+        lambda x: ops.concatenate([x[..., None], -x[..., None]], axis=-1),
+    ),
+    ('stack', lambda x: ops.stack([x, -x], axis=-1)),
+    ('reshape', lambda x: ops.reshape(x, (*x.shape, 1))),
+    ('reshape_method', lambda x: x.reshape(*x.shape, 1, 1)),
+    (
+        'transpose',
+        lambda x: ops.transpose(
+            ops.stack([x, -x], axis=-1)[..., None],
+            (*range(x.ndim), x.ndim + 1, x.ndim),
+        ),
+    ),
+    ('transpose_none', ops.transpose),
 )
 
 
@@ -820,13 +887,14 @@ class JitTest(parameterized.TestCase):
           p=3,
       )
       expected = op_fn(x)
-      # Every op that returns a disk or a seminorm propagates the NaN element.
+      # Every op that returns a disk or a seminorm propagates the NaN element
+      # to every output entry computed from it.
       if isinstance(expected, pml.PArray):
-        self.assertTrue(jnp.isnan(expected.log_radius[-1]))
+        self.assertTrue(jnp.all(jnp.isnan(expected.log_radius[-1])))
       elif isinstance(expected, jax.Array) and jnp.issubdtype(
           expected.dtype, jnp.floating
       ):
-        self.assertTrue(jnp.isnan(expected[-1]))
+        self.assertTrue(jnp.all(jnp.isnan(expected[-1])))
       for transformed in (jax.jit(op_fn), jax.jit(jax.vmap(op_fn))):
         actual = transformed(x)
         self.assertEqual(
@@ -1464,6 +1532,629 @@ class OneSidedMaxTest(absltest.TestCase):
         )
         self.assertEqual(primal, expected_primal)
         self.assertEqual(tangent, expected_tangent)
+
+
+def _assert_fields(x: pml.PArray, unit, valuation, log_radius) -> None:
+  """Asserts that the stored fields of `x` equal the given values."""
+  np.testing.assert_array_equal(x.unit, unit)
+  np.testing.assert_array_equal(x.valuation, valuation)
+  np.testing.assert_array_equal(x.log_radius, log_radius)
+
+
+def _eqn_primitives(eqn) -> set[str]:
+  """Collects the primitive name of `eqn` and of the jaxprs nested in it."""
+  names = {eqn.primitive.name}
+  for param in eqn.params.values():
+    for sub in param if isinstance(param, tuple) else (param,):
+      if hasattr(sub, 'jaxpr'):
+        names |= _traced_primitives(sub)
+  return names
+
+
+def _traced_primitives(jaxpr) -> set[str]:
+  """Collects primitive names inside a ClosedJaxpr, including nested calls."""
+  return set().union(*(_eqn_primitives(eqn) for eqn in jaxpr.jaxpr.eqns))
+
+
+class SumTest(parameterized.TestCase):
+  """Tests for `ops.sum`."""
+
+  @parameterized.product(dtype=_DEFAULT_DTYPES)
+  def test_sum_matches_literals(self, dtype):
+    x = pml.array(
+        jnp.array([[1, 2, 3], [4, 5, 9]], dtype=dtype),
+        log_radius=[[-2.0, -jnp.inf, -1.0], [-3.0, -4.0, -jnp.inf]],
+        p=3,
+    )
+    # Columns: 1 + 4 = 5, 2 + 5 = 7, 3 + 9 = 12 = 4 * 3**1.
+    # Rows: 1 + 2 + 3 = 6 = 2 * 3**1, 4 + 5 + 9 = 18 = 2 * 3**2.
+    # All entries: 24 = 8 * 3**1.
+    cases = (
+        (0, (1, 3), [5, 7, 4], [0, 0, 1], [-2.0, -4.0, -1.0]),
+        (-1, (2, 1), [2, 2], [1, 2], [-1.0, -3.0]),
+        (None, (1, 1), 8, 1, -1.0),
+    )
+    for axis, keepdims_shape, unit, valuation, log_radius in cases:
+      with self.subTest(axis=axis):
+        got = ops.sum(x, axis=axis)
+        self.assertEqual(got.dtype, dtype)
+        _assert_fields(got, unit, valuation, log_radius)
+        got_kd = ops.sum(x, axis=axis, keepdims=True)
+        self.assertEqual(got_kd.shape, keepdims_shape)
+
+  def test_sum_over_size_zero_axis_is_exact_zero(self):
+    got = ops.sum(pml.array(jnp.empty((2, 0), dtype=jnp.int32), p=3), axis=1)
+    self.assertEqual(got.shape, (2,))
+    _assert_fields(got, 0, 0, -jnp.inf)
+
+  def test_sum_0d_returns_input(self):
+    x = pml.array(jnp.int32(5), log_radius=-1.0, p=3)
+    for axis in (None, ()):
+      with self.subTest(axis=axis):
+        got = ops.sum(x, axis=axis)
+        self.assertEqual(got.shape, ())
+        self.assertEqual(got.dtype, jnp.int32)
+        _assert_fields(got, 5, 0, -1.0)
+
+  def test_sum_negative_valuations(self):
+    # 1 * 3**-2 + 1 = 10 * 3**-2, and 1 * 3**-1 + 2 * 3**-1 = 1.
+    x = pml.array(
+        unit=jnp.array([[1, 1], [1, 2]], dtype=jnp.int32),
+        valuation=jnp.array([[-2, 0], [-1, -1]], dtype=jnp.int32),
+        p=3,
+    )
+    _assert_fields(ops.sum(x, axis=1), [10, 1], [-2, 0], -jnp.inf)
+
+  def test_sum_multi_axis_capacity_widening(self):
+    # Each entry sums 3 * 50 = 150 ones; 150 = 69 (mod 81) and 69 = 23 * 3**1,
+    # with log_radius widened to -4 (K = 4 for p = 3 in int8). The add tests
+    # cover the p = 2 and K = 1 regimes.
+    x = pml.array(jnp.ones((3, 2, 50), jnp.int8), p=3)
+    got = ops.sum(x, axis=(0, 2))
+    self.assertEqual(got.shape, (2,))
+    _assert_fields(got, [23, 23], [1, 1], [-4.0, -4.0])
+
+  @parameterized.product(dtype=_BOUND_DTYPES)
+  def test_sum_capacity_widening_and_nan(self, dtype):
+    k = _P3_DIGITS[dtype]
+    bound = 3**k - 1
+    # [B, 1] sums to 3**K, which leaves [-B, B]: unit 0 and log_radius -K.
+    s = ops.sum(pml.array(jnp.asarray([bound, 1], dtype=dtype), p=3))
+    self.assertEqual(s.dtype, dtype)
+    _assert_fields(s, 0, 0, -k)
+
+    nan_in = pml.array(
+        jnp.asarray([1, 2], dtype=dtype), log_radius=[-1.0, jnp.nan], p=3
+    )
+    self.assertTrue(jnp.isnan(ops.sum(nan_in).log_radius))
+
+  def test_sum_valuation_overflow_sets_nan(self):
+    # 1 * 3**127 + 2 * 3**127 = 1 * 3**128 overflows the int8 valuation, while
+    # 1 * 3**127 + 1 * 3**127 = 2 * 3**127 fits.
+    def sum_at_127(units):
+      v = jnp.asarray([127, 127], jnp.int8)
+      x = pml.array(unit=jnp.asarray(units, jnp.int8), valuation=v, p=3)
+      return ops.sum(x)
+
+    self.assertTrue(jnp.isnan(sum_at_127([1, 2]).log_radius))
+    _assert_fields(sum_at_127([1, 1]), 2, 127, -jnp.inf)
+
+  def test_sum_one_sided_tangents(self):
+
+    def sum_tangent(log_r, d_log_r):
+      def sum_log_radius(log_r):
+        x = pml.array(jnp.zeros(log_r.shape, jnp.int32), log_radius=log_r, p=3)
+        return ops.sum(x).log_radius
+
+      return jax.jvp(sum_log_radius, (log_r,), (d_log_r,))[1]
+
+    tie = jnp.array([0.0, 0.0, -1.0], jnp.float32)
+    d_tie = jnp.array([1.0, -2.0, 5.0], jnp.float32)
+    d_neg = jnp.array([-1.0, -3.0, 5.0], jnp.float32)
+    for name, fn in (('eager', sum_tangent), ('jit', jax.jit(sum_tangent))):
+      with self.subTest(name):
+        # Entries 0 and 1 tie at 0.0: max(1.0, -2.0) = 1.0, and
+        # max(-1.0, -3.0) = -1.0 when both tangents are negative.
+        np.testing.assert_array_equal(fn(tie, d_tie), 1.0)
+        np.testing.assert_array_equal(fn(tie, d_neg), -1.0)
+    # Negative control: jnp.max averages the tied tangents to -0.5.
+    _, builtin_tangent = jax.jvp(jnp.max, (tie,), (d_tie,))
+    np.testing.assert_array_equal(builtin_tangent, -0.5)
+
+    # Tie against the capacity-widening floor (-K = -4 for 80 + 1 in int8):
+    # shrinking below -4 is blocked (max(-1.0, 0.0) = 0.0), growing gives 1.0.
+    def sum_wide(log_r):
+      x = pml.array(jnp.array([80, 1], jnp.int8), log_radius=log_r, p=3)
+      return ops.sum(x).log_radius
+
+    at_floor = jnp.array([-4.0, -jnp.inf], jnp.float32)
+    for d_log_r, expected in ((-1.0, 0.0), (1.0, 1.0)):
+      d = jnp.array([d_log_r, 0.0], jnp.float32)
+      _, tangent = jax.jvp(sum_wide, (at_floor,), (d,))
+      np.testing.assert_array_equal(tangent, expected)
+
+
+class MatmulTest(parameterized.TestCase):
+  """Tests for `ops.matmul`."""
+
+  @staticmethod
+  def _explicit_matmul(lhs: pml.PArray, rhs: pml.PArray) -> pml.PArray:
+    """Reference 1-D/2-D matmul by `ops.multiply` and sequential `ops.add`."""
+    lhs_2d = lhs if lhs.ndim == 2 else lhs[None, :]
+    rhs_2d = rhs if rhs.ndim == 2 else rhs[:, None]
+    terms = ops.multiply(lhs_2d[:, :, None], rhs_2d[None, :, :])
+    out = terms[:, 0]
+    for k in range(1, terms.shape[1]):
+      out = ops.add(out, terms[:, k])
+    if lhs.ndim == 1:
+      out = out[0]
+    if rhs.ndim == 1:
+      out = out[..., 0]
+    return out
+
+  @parameterized.product(dtype=_DEFAULT_DTYPES)
+  def test_matmul_matches_literals(self, dtype):
+    # 1-D @ 1-D: 2 * 1 + 3 * 4 + (-1) * 2 = 12 = 4 * 3**1. The log radius is
+    # the largest of |a_k| r_bk, |b_k| r_ak and r_ak r_bk: -2 from
+    # |a_2| r_b2 = |3|_3 * 3**-1 when only b is a disk, and -1 from
+    # |b_3| r_a3 = |2|_3 * 3**-1 once a is a disk.
+    a_int = jnp.array([2, 3, -1], dtype=dtype)
+    a_pa = pml.array(a_int, log_radius=[-2.0, -jnp.inf, -1.0], p=3)
+    b_int = jnp.array([1, 4, 2], dtype=dtype)
+    b_pa = pml.array(b_int, log_radius=[-3.0, -1.0, -2.0], p=3)
+    cases = (
+        ('int_disk', a_int, b_pa, -2.0),
+        ('disk_disk', a_pa, b_pa, -1.0),
+        ('disk_int', a_pa, b_int, -1.0),
+    )
+    for name, lhs, rhs, log_radius in cases:
+      with self.subTest(name):
+        got = ops.matmul(lhs, rhs)
+        self.assertEqual(got.dtype, dtype)
+        _assert_fields(got, 4, 1, log_radius)
+
+  def test_matmul_batched_and_vector_operands(self):
+    # Broadcast batch dims (2, 1, 2, 3) @ (1, 3, 3, 2) -> (2, 3, 2, 2).
+    a = pml.array(
+        jnp.arange(12, dtype=jnp.int32).reshape(2, 1, 2, 3) - 4,
+        log_radius=jnp.full((2, 1, 2, 3), -2.0, jnp.float32),
+        p=3,
+    )
+    b = pml.array(
+        jnp.arange(18, dtype=jnp.int32).reshape(1, 3, 3, 2) - 5,
+        log_radius=jnp.full((1, 3, 3, 2), -1.0, jnp.float32),
+        p=3,
+    )
+    got = ops.matmul(a, b)
+    self.assertEqual(got.shape, (2, 3, 2, 2))
+    for i, j in np.ndindex(2, 3):
+      ref = self._explicit_matmul(a[i, 0], b[0, j])
+      _assert_fields(got[i, j], ref.unit, ref.valuation, ref.log_radius)
+
+    # A 1-D right operand becomes a column, which is then squeezed out.
+    v = pml.asarray(jnp.array([1, 0, 2], jnp.int32), p=3)
+    ref = self._explicit_matmul(a[0, 0], v)
+    got = ops.matmul(a[0, 0], v)
+    self.assertEqual(got.shape, (2,))
+    _assert_fields(got, ref.unit, ref.valuation, ref.log_radius)
+
+    # 1-D operands against batched 3-D tensors broadcast batch axes and squeeze.
+    got_left = ops.matmul(v, b[0])
+    self.assertEqual(got_left.shape, (3, 2))
+    for j in range(3):
+      ref = self._explicit_matmul(v, b[0, j])
+      _assert_fields(got_left[j], ref.unit, ref.valuation, ref.log_radius)
+
+    got_right = ops.matmul(a[:, 0], v)
+    self.assertEqual(got_right.shape, (2, 2))
+    for i in range(2):
+      ref = self._explicit_matmul(a[i, 0], v)
+      _assert_fields(got_right[i], ref.unit, ref.valuation, ref.log_radius)
+
+  def test_matmul_empty_contraction_is_exact_zero(self):
+    got = ops.matmul(
+        pml.array(jnp.ones((2, 0), dtype=jnp.int16), p=3),
+        jnp.ones((0, 3), dtype=jnp.int16),
+    )
+    self.assertEqual(got.shape, (2, 3))
+    self.assertEqual(got.dtype, jnp.int16)
+    _assert_fields(got, 0, 0, -jnp.inf)
+
+  @parameterized.product(dtype=_BOUND_DTYPES)
+  def test_matmul_capacity_widening(self, dtype):
+    k = _P3_DIGITS[dtype]
+    bound = 3**k - 1
+    # Product widening: [B, 0] @ [B, 1]^T = B**2 = 1 (mod 3**K) since
+    # B = -1 (mod 3**K), with log_radius -K.
+    a = pml.array(jnp.asarray([[bound, 0]], dtype=dtype), p=3)
+    b = pml.array(jnp.asarray([[bound], [1]], dtype=dtype), p=3)
+    prod_wide = ops.matmul(a, b)
+    self.assertEqual(prod_wide.dtype, dtype)
+    _assert_fields(prod_wide, [[1]], [[0]], [[-k]])
+
+    # Sum widening: [B, 1] @ [1, 1]^T = 3**K = 0 (mod 3**K), log_radius -K.
+    sum_wide = ops.matmul(
+        jnp.asarray([[bound, 1]], dtype=dtype),
+        pml.array(jnp.asarray([[1], [1]], dtype=dtype), p=3),
+    )
+    _assert_fields(sum_wide, [[0]], [[0]], [[-k]])
+
+  def test_matmul_int8_contraction_longer_than_int8_max(self):
+    # 200 ones sum to 200 = 38 (mod 81), with log_radius -K = -4 (p = 3, int8).
+    got = ops.matmul(
+        pml.array(jnp.ones((1, 200), jnp.int8), p=3), jnp.ones(200, jnp.int8)
+    )
+    self.assertEqual(got.dtype, jnp.int8)
+    _assert_fields(got, [38], [0], [-4.0])
+
+  def test_matmul_valuation_overflow_sets_nan(self):
+    # 2**64 * 2**64 = 2**128 overflows the int8 valuation, while
+    # 2**63 * 2**64 = 2**127 fits.
+    b = pml.array(
+        unit=jnp.asarray([[1], [1]], dtype=jnp.int8),
+        valuation=jnp.asarray([[64], [0]], dtype=jnp.int8),
+        p=2,
+    )
+
+    def times_b(valuation):
+      v = jnp.asarray([[valuation, 0]], jnp.int8)
+      a = pml.array(unit=jnp.asarray([[1, 0]], jnp.int8), valuation=v, p=2)
+      return ops.matmul(a, b)
+
+    self.assertTrue(jnp.isnan(times_b(64).log_radius[0, 0]))
+    _assert_fields(times_b(63), [[1]], [[127]], [[-jnp.inf]])
+
+  def test_matmul_one_sided_tangents(self):
+    # x = [3, 1] (|3|_3 = 3**-1, |1|_3 = 1) at p = 3 and A = [[1, 2], [1, 1]]
+    # with log_radius [[1.0, -2.0], [0.0, 0.0]]. Column 0 terms have log radii
+    # -1 + 1.0 = 0.0 and 0 + 0.0 = 0.0 (a tie); column 1 terms have
+    # -1 - 2.0 = -3.0 and 0 + 0.0 = 0.0.
+    x = jnp.array([3, 1], dtype=jnp.int32)
+    a_center = jnp.array([[1, 2], [1, 1]], dtype=jnp.int32)
+    log_r0 = jnp.array([[1.0, -2.0], [0.0, 0.0]], jnp.float32)
+
+    def tangent_of(d_log_r):
+      return jax.jvp(
+          lambda log_r: (
+              x @ pml.array(a_center, log_radius=log_r, p=3)
+          ).log_radius,
+          (log_r0,),
+          (d_log_r,),
+      )[1]
+
+    d_pos = jnp.array([[2.0, 5.0], [-1.0, 3.0]], jnp.float32)
+    np.testing.assert_array_equal(jax.jit(tangent_of)(d_pos), [2.0, 3.0])
+    # Negative control: jnp.max averages the tied tangents 2.0 and -1.0.
+    _, builtin_tangent = jax.jvp(
+        lambda log_r: jnp.max(jnp.stack([-1.0 + log_r[0], log_r[1]]), axis=0),
+        (log_r0,),
+        (d_pos,),
+    )
+    np.testing.assert_array_equal(builtin_tangent[0], 0.5)
+
+  def test_matmul_multi_chunk_log_radius_matches_explicit(self):
+    # The contraction spans two log-radius chunks, and the second chunk holds
+    # +inf, NaN and -inf log radii.
+    chunk = ops._MATMUL_LOG_RADIUS_CHUNK  # pylint: disable=protected-access
+    k_len = chunk + 8
+    a_np = np.arange(1, 2 * k_len + 1, dtype=np.int32).reshape(2, k_len) % 5 - 2
+    b_np = np.arange(1, 3 * k_len + 1, dtype=np.int32).reshape(k_len, 3) % 7 - 3
+    # Fix the entries that meet the non-finite log radii in output column 0.
+    a_np[0, chunk + 1], b_np[chunk + 1, 0] = 2, -1
+    a_np[1, chunk + 2], b_np[chunk + 2, 0] = -2, 2
+    a_log_r = np.full((2, k_len), -3.0, np.float32)
+    a_log_r[0, chunk + 1] = np.inf
+    a_log_r[1, chunk + 2] = np.nan
+    a_log_r[:, chunk + 4] = -np.inf
+    b_log_r = (
+        -1.0 - np.arange(3 * k_len, dtype=np.float32).reshape(k_len, 3) % 4
+    )
+    a_pa = pml.array(jnp.asarray(a_np), log_radius=a_log_r, p=3)
+    b_pa = pml.array(jnp.asarray(b_np), log_radius=b_log_r, p=3)
+    ref = self._explicit_matmul(a_pa, b_pa)
+    # |b[chunk + 1, 0]|_3 * r = 1 * inf makes entry (0, 0) the whole line, and
+    # the NaN radius of a[1, chunk + 2] makes entry (1, 0) NaN.
+    self.assertTrue(np.isposinf(ref.log_radius[0, 0]))
+    self.assertTrue(np.isnan(ref.log_radius[1, 0]))
+    for name, fn in (
+        ('eager', ops.matmul),
+        ('jit', jax.jit(ops.matmul)),
+        ('vmap', jax.vmap(ops.matmul, in_axes=(0, None))),
+    ):
+      with self.subTest(name):
+        _assert_fields(fn(a_pa, b_pa), ref.unit, ref.valuation, ref.log_radius)
+
+  @staticmethod
+  def _cross_chunk_tie():
+    """Returns `log_r -> ones @ ones` log radius over two chunks, and a tie."""
+    chunk = ops._MATMUL_LOG_RADIUS_CHUNK  # pylint: disable=protected-access
+    k_len = chunk + 8
+    ones_a = jnp.ones((1, k_len), jnp.int32)
+    ones_b = jnp.ones((k_len, 1), jnp.int32)
+
+    def matmul_log_radius(log_r):
+      a = pml.array(ones_a, log_radius=log_r, p=3)
+      return ops.matmul(a, ones_b).log_radius
+
+    log_r = (
+        jnp.full((1, k_len), -5.0, jnp.float32)
+        .at[0, 0]
+        .set(-1.0)
+        .at[0, chunk + 3]
+        .set(-1.0)
+    )
+    return matmul_log_radius, log_r
+
+  def test_matmul_cross_chunk_tie_tangent_is_one_sided(self):
+    matmul_log_radius, log_r = self._cross_chunk_tie()
+    chunk = ops._MATMUL_LOG_RADIUS_CHUNK  # pylint: disable=protected-access
+    d_log_r = jnp.zeros_like(log_r).at[0, 0].set(-2.0).at[0, chunk + 3].set(4.0)
+    primal, tangent = jax.jvp(matmul_log_radius, (log_r,), (d_log_r,))
+    np.testing.assert_array_equal(primal, [[-1.0]])
+    np.testing.assert_array_equal(tangent, [[4.0]])
+
+  def test_matmul_capacity_floor_tie_tangent_is_one_sided(self):
+    # Tie against the capacity-widening floor (-K = -4 for 80 * 1 + 1 * 1 = 81
+    # in int8 at p = 3): shrinking below -4 is blocked (max(-1.0, 0.0) = 0.0),
+    # growing passes through (max(1.0, 0.0) = 1.0).
+    rhs = jnp.array([[1], [1]], jnp.int8)
+
+    def matmul_wide(log_r):
+      lhs = pml.array(jnp.array([[80, 1]], jnp.int8), log_radius=log_r, p=3)
+      return ops.matmul(lhs, rhs).log_radius
+
+    at_floor = jnp.array([[-4.0, -jnp.inf]], jnp.float32)
+    for d_log_r, expected in ((-1.0, 0.0), (1.0, 1.0)):
+      d = jnp.array([[d_log_r, 0.0]], jnp.float32)
+      primal, tangent = jax.jvp(matmul_wide, (at_floor,), (d,))
+      np.testing.assert_array_equal(primal, [[-4.0]])
+      np.testing.assert_array_equal(tangent, [[expected]])
+
+  def test_matmul_center_scan_does_not_read_log_radius(self):
+    matmul_log_radius, log_r = self._cross_chunk_tie()
+    jaxpr = jax.make_jaxpr(matmul_log_radius)(log_r)
+    self.assertIn('scan', _traced_primitives(jaxpr))
+    reads_log_r = set(jaxpr.jaxpr.invars)
+    for eqn in jaxpr.jaxpr.eqns:
+      if any(v in reads_log_r for v in eqn.invars if not hasattr(v, 'val')):
+        reads_log_r.update(eqn.outvars)
+        self.assertNotIn('scan', _eqn_primitives(eqn))
+
+
+class ShapeOpsTest(parameterized.TestCase):
+  """Tests for `ops.where`, `concatenate`, `stack`, `reshape`, `transpose`."""
+
+  def test_where_selects_all_fields(self):
+    cond = jnp.array([[True], [False]])
+    # 9 = 1 * 3**2 and 6 = 2 * 3**1. The NaN log radius in b is not selected.
+    a = pml.array(
+        jnp.array([5, 9, 0], jnp.int32), log_radius=[-1.0, -jnp.inf, -2.0], p=3
+    )
+    b = pml.array(
+        jnp.array([[1, 2, 3], [4, 6, 9]], jnp.int32),
+        log_radius=[[jnp.nan, -1.0, -jnp.inf], [-2.0, -4.0, -1.0]],
+        p=3,
+    )
+    got = ops.where(cond, a, b)
+    self.assertEqual((got.p, got.dtype), (3, jnp.int32))
+    _assert_fields(
+        got,
+        [[5, 1, 0], [4, 2, 1]],
+        [[0, 2, 0], [0, 1, 2]],
+        [[-1.0, -jnp.inf, -2.0], [-2.0, -4.0, -1.0]],
+    )
+    # A nonzero integer condition selects a; else the Python int 12 = 4 * 3**1.
+    _assert_fields(
+        ops.where(jnp.array([0, -2, 3], jnp.int32), a, 12),
+        [4, 1, 0],
+        [1, 2, 0],
+        [-jnp.inf, -jnp.inf, -2.0],
+    )
+
+  def test_concatenate_joins_all_fields(self):
+    # 9 = 1 * 3**2, 3 = 1 * 3**1, 45 = 5 * 3**2 and 6 = 2 * 3**1.
+    a = pml.array(
+        jnp.array([[1, 9], [3, 2]], jnp.int32),
+        log_radius=[[-1.0, -jnp.inf], [-2.0, -3.0]],
+        p=3,
+    )
+    got = ops.concatenate([a, jnp.array([[45, 6]], jnp.int32)], axis=0)
+    self.assertEqual((got.p, got.dtype), (3, jnp.int32))
+    _assert_fields(
+        got,
+        [[1, 1], [1, 2], [5, 2]],
+        [[0, 2], [1, 0], [2, 1]],
+        [[-1.0, -jnp.inf], [-2.0, -3.0], [-jnp.inf, -jnp.inf]],
+    )
+    # axis=None flattens the inputs, including a Python int.
+    flat = ops.concatenate([a, 9], axis=None)
+    self.assertEqual(flat.shape, (5,))
+    _assert_fields(
+        flat,
+        [1, 1, 1, 2, 1],
+        [0, 2, 1, 0, 2],
+        [-1.0, -jnp.inf, -2.0, -3.0, -jnp.inf],
+    )
+
+  def test_stack_joins_all_fields(self):
+    # 9 = 1 * 3**2, 3 = 1 * 3**1 and 6 = 2 * 3**1.
+    a = pml.array(jnp.array([1, 9], jnp.int32), log_radius=[-1.0, -2.0], p=3)
+    got = ops.stack([a, jnp.array([3, 2], jnp.int32)], axis=1)
+    self.assertEqual((got.p, got.dtype), (3, jnp.int32))
+    _assert_fields(
+        got,
+        [[1, 1], [1, 2]],
+        [[0, 1], [2, 0]],
+        [[-1.0, -jnp.inf], [-2.0, -jnp.inf]],
+    )
+    # A Python int with a 0-D PArray.
+    s0 = pml.array(jnp.asarray(6, jnp.int32), log_radius=-1.0, p=3)
+    _assert_fields(ops.stack([9, s0]), [1, 2], [2, 1], [-jnp.inf, -1.0])
+
+  def test_reshape_and_transpose_move_all_fields(self):
+    # 3 = 1 * 3**1, 9 = 1 * 3**2 and 6 = 2 * 3**1.
+    x = pml.array(
+        jnp.array([[1, 3, 9], [2, 6, 0]], dtype=jnp.int32),
+        log_radius=[[-1.0, -jnp.inf, -2.0], [-3.0, jnp.nan, -4.0]],
+        p=3,
+    )
+    # Fields in row-major order, regrouped into rows of 2.
+    r = ops.reshape(x, (3, 2))
+    self.assertEqual((r.p, r.dtype), (3, jnp.int32))
+    _assert_fields(
+        r,
+        [[1, 1], [1, 2], [2, 0]],
+        [[0, 1], [2, 0], [1, 0]],
+        [[-1.0, -jnp.inf], [-2.0, -3.0], [jnp.nan, -4.0]],
+    )
+    _assert_fields(
+        ops.transpose(x),
+        [[1, 2], [1, 2], [1, 0]],
+        [[0, 0], [1, 1], [2, 0]],
+        [[-1.0, -3.0], [-jnp.inf, jnp.nan], [-2.0, -4.0]],
+    )
+
+  @staticmethod
+  def _shape_op_chain(x: pml.PArray) -> pml.PArray:
+    """Applies where, concatenate, stack, reshape and transpose to (2, 3) x."""
+    y = ops.where(jnp.array([True, False, True]), x, 7)
+    z = ops.concatenate([y, x[:1]])
+    return ops.transpose(ops.reshape(ops.stack([z[0], z[2]], axis=1), (2, 3)))
+
+  def test_log_radius_tangents_pass_through(self):
+    def log_radius(log_r):
+      x = pml.array(
+          jnp.array([[1, 2, 4], [5, 7, 8]], jnp.int32), log_radius=log_r, p=3
+      )
+      return self._shape_op_chain(x).log_radius
+
+    d_log_r = jnp.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], jnp.float32)
+    _, tangent = jax.jvp(
+        log_radius, (jnp.zeros((2, 3), jnp.float32),), (d_log_r,)
+    )
+    # where: [[1, 0, 3], [4, 0, 6]] (the int branch has a zero tangent);
+    # concatenate appends row [1, 2, 3]; stacking rows 0 and 2 as columns
+    # gives [[1, 1], [0, 2], [3, 3]]; reshaping to (2, 3) gives
+    # [[1, 1, 0], [2, 3, 3]], and transposing gives the result.
+    np.testing.assert_array_equal(tangent, [[1.0, 2.0], [1.0, 3.0], [0.0, 3.0]])
+
+  def test_static_indexing_and_shape_ops_emit_no_gather(self):
+    x = pml.array(jnp.array([[1, 2, 4], [5, 7, 8]], jnp.int32), p=3)
+    static = jax.make_jaxpr(
+        lambda a: self._shape_op_chain(a)[:, 1:].log_radius
+    )(x)
+    self.assertNotIn('gather', _traced_primitives(static))
+    # Negative control: an array index lowers to a gather.
+    gathered = jax.make_jaxpr(lambda a: a[jnp.array([1, 0])].log_radius)(x)
+    self.assertIn('gather', _traced_primitives(gathered))
+
+  def test_numpy_integer_axes_and_shapes(self):
+    # [[1, 2], [3, 4]] has column sums [4, 6 = 2 * 3**1] and total 10.
+    x = pml.array(jnp.array([[1, 2], [3, 4]], jnp.int32), p=3)
+    _assert_fields(ops.sum(x, axis=np.int64(0)), [4, 2], [0, 1], -jnp.inf)
+    _assert_fields(ops.sum(x, axis=(np.int32(0), np.int64(1))), 10, 0, -jnp.inf)
+    self.assertEqual(ops.reshape(x, np.int64(4)).shape, (4,))
+    self.assertEqual(ops.reshape(x, (np.int64(1), np.int32(4))).shape, (1, 4))
+    np.testing.assert_array_equal(
+        ops.transpose(x, (np.int64(1), np.int64(0))).center, [[1, 3], [2, 4]]
+    )
+    self.assertEqual(ops.concatenate([x, x], axis=np.int64(1)).shape, (2, 4))
+    self.assertEqual(ops.stack([x, x], axis=np.int64(2)).shape, (2, 2, 2))
+
+  def test_weak_int_tracer_wider_than_dtype_widens_log_radius(self):
+    # In int8 at p = 3 (K = 4, B = 80), a Python int 200 passed to jax.jit is
+    # a weakly typed int32 (or int64) tracer: 200 = 38 (mod 81) with
+    # log_radius -4. Wrapping it to int8 would give -56 with log_radius -inf.
+    pa8 = pml.array(jnp.asarray(5, dtype=jnp.int8), p=3)
+    cases = (
+        ('where', lambda s: ops.where(jnp.array([True, False]), pa8, s)),
+        ('stack', lambda s: ops.stack([pa8, s])),
+        ('concatenate', lambda s: ops.concatenate([pa8, s], axis=None)),
+    )
+    for name, fn in cases:
+      with self.subTest(name):
+        got = jax.jit(fn)(200)
+        self.assertEqual(got.dtype, jnp.int8)
+        _assert_fields(got, [5, 38], [0, 0], [-jnp.inf, -4.0])
+
+    # jnp.full keeps the weak type: [1, 0] @ [200, 200] = 200 = 38 (mod 81).
+    row = pml.array(jnp.array([1, 0], jnp.int8), p=3)
+    got = jax.jit(lambda s: ops.matmul(row, jnp.full((2,), s)))(200)
+    self.assertEqual(got.dtype, jnp.int8)
+    _assert_fields(got, 38, 0, -4.0)
+
+
+# Ops that convert their operands with the same rules as `add`.
+_COERCING_OPS = (
+    ('matmul', ops.matmul),
+    ('where', lambda a, b: ops.where(jnp.array([True, False]), a, b)),
+    ('concatenate', lambda a, b: ops.concatenate([a, b])),
+    ('stack', lambda a, b: ops.stack([a, b])),
+)
+
+
+class OpErrorsTest(parameterized.TestCase):
+  """Errors raised by `sum`, `matmul` and the shape operations."""
+
+  @parameterized.named_parameters([
+      (f'{op_name}_{kind}', op, kind)
+      for (op_name, op), kind in itertools.product(
+          _COERCING_OPS, ('no_parray', 'prime_mismatch', 'bool', 'overflow')
+      )
+  ])
+  def test_operand_conversion_errors(self, op, kind):
+    pa8 = pml.array(jnp.array([1, 2], jnp.int8), p=3)
+    operands, error = {
+        'no_parray': ((jnp.array([1, 2]), jnp.array([3, 4])), ValueError),
+        'prime_mismatch': (
+            (pa8, pml.array(jnp.array([1, 2], jnp.int8), p=5)),
+            ValueError,
+        ),
+        'bool': ((pa8, True), TypeError),
+        # 128 does not fit in int8.
+        'overflow': ((pa8, 128), OverflowError),
+    }[kind]
+    with self.assertRaises(error):
+      op(*operands)
+
+  @parameterized.named_parameters(
+      ('sum_bool', lambda x: ops.sum(x, axis=True)),
+      ('sum_float', lambda x: ops.sum(x, axis=1.0)),
+      ('sum_str', lambda x: ops.sum(x, axis='')),
+      # Empty bytes would otherwise act as an empty axis tuple.
+      ('sum_empty_bytes', lambda x: ops.sum(x, axis=b'')),
+      ('sum_bytes', lambda x: ops.sum(x, axis=b'\x00')),
+      ('concatenate_bool', lambda x: ops.concatenate([x, x], axis=True)),
+      ('stack_bool', lambda x: ops.stack([x, x], axis=True)),
+      ('reshape_bool', lambda x: ops.reshape(x, (True, 6))),
+      ('reshape_str', lambda x: ops.reshape(x, '23')),
+      ('transpose_bool', lambda x: ops.transpose(x, (True, False))),
+      ('transpose_str', lambda x: ops.transpose(x, '')),
+      ('transpose_bytes', lambda x: ops.transpose(x, b'\x01\x00')),
+  )
+  def test_non_integer_axis_or_shape_raises(self, call):
+    with self.assertRaises(TypeError):
+      call(pml.array(jnp.ones((2, 3), dtype=jnp.int32), p=3))
+
+  @parameterized.named_parameters(
+      ('matmul_0d_parray', lambda x: ops.matmul(pml.array(1, p=3), x)),
+      ('matmul_0d_int', lambda x: ops.matmul(jnp.int32(1), x)),
+      ('matmul_contraction_mismatch', lambda x: ops.matmul(x, x)),
+      (
+          'matmul_batch_mismatch',
+          lambda _: ops.matmul(
+              pml.array(jnp.ones((2, 2, 3), dtype=jnp.int32), p=3),
+              jnp.ones((3, 3, 2), dtype=jnp.int32),
+          ),
+      ),
+      ('concatenate_empty', lambda x: ops.concatenate([])),
+      ('stack_empty', lambda x: ops.stack([])),
+      ('sum_axis_out_of_bounds', lambda x: ops.sum(x, axis=-3)),
+      ('sum_duplicate_axis', lambda x: ops.sum(x, axis=(0, -2))),
+  )
+  def test_op_specific_value_errors(self, call):
+    with self.assertRaises(ValueError):
+      call(pml.array(jnp.ones((2, 3), dtype=jnp.int32), p=3))
 
 
 if __name__ == '__main__':

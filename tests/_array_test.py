@@ -334,5 +334,285 @@ class TypedTest(absltest.TestCase):
       add(jnp.array([1, 2]), jnp.array([1, 2, 3]))
 
 
+class PArrayOperatorsTest(parameterized.TestCase):
+  """Tests for `PArray.__matmul__`, `__rmatmul__`, and `__rsub__`."""
+
+  @parameterized.parameters(*INT_DTYPES)
+  def test_matmul_operators(self, dtype):
+    # At p = 3, x = [3, 1] has log norms [-1, 0].
+    x = jnp.array([3, 1], dtype=dtype)
+    a = _array.array(
+        jnp.array([[1, 2], [2, 1]], dtype=dtype),
+        log_radius=[[1.0, -3.0], [-2.0, -1.0]],
+        p=3,
+    )
+    # x @ a = [3*1 + 1*2, 3*2 + 1*1] = [5, 7]. Each log radius is the max
+    # over terms of log|x_i| + a's log radius: column 0 max(-1 + 1, 0 - 2) = 0
+    # and column 1 max(-1 - 3, 0 - 1) = -1.
+    left = x @ a
+    self.assertEqual(left.dtype, dtype)
+    np.testing.assert_array_equal(left.unit, [5, 7])
+    np.testing.assert_array_equal(left.valuation, [0, 0])
+    np.testing.assert_array_equal(left.log_radius, [0.0, -1.0])
+
+    # a @ x = [1*3 + 2*1, 2*3 + 1*1] = [5, 7]; log radii are
+    # [max(-1 + 1, 0 - 3), max(-1 - 2, 0 - 1)] = [0, -1].
+    right = a @ x
+    self.assertEqual(right.dtype, dtype)
+    np.testing.assert_array_equal(right.unit, [5, 7])
+    np.testing.assert_array_equal(right.valuation, [0, 0])
+    np.testing.assert_array_equal(right.log_radius, [0.0, -1.0])
+
+  def test_numpy_host_operands_raise(self):
+    # Setting __array_ufunc__ = None lets PArray handle np_array @ x and
+    # np_array - x (raising TypeError on host arrays) instead of NumPy
+    # building an object array.
+    x = _array.array([1, 2], p=3)
+    with self.subTest('rmatmul'), self.assertRaises(TypeError):
+      _ = np.array([[1, 2]]) @ x
+    with self.subTest('rsub'), self.assertRaises(TypeError):
+      _ = np.array([1, 2]) - x
+
+
+class ArrayShapeAndIndexingTest(parameterized.TestCase):
+  """Tests for PArray shape methods, indexing, iteration, and truth value."""
+
+  @parameterized.parameters(*INT_DTYPES)
+  def test_reshape_method(self, dtype):
+    # At p = 3: 3 = 1 * 3, 9 = 1 * 3**2, 6 = 2 * 3.
+    x = _array.array(
+        jnp.array([[1, 3, 9], [2, 6, 0]], dtype=dtype),
+        log_radius=[[-1.0, -jnp.inf, -2.0], [-3.0, jnp.nan, -4.0]],
+        p=3,
+    )
+    for name, reshape in (
+        ('tuple', lambda a: a.reshape((3, 2))),
+        ('ints', lambda a: a.reshape(3, 2)),
+        ('inferred', lambda a: a.reshape(-1, 2)),
+        ('numpy_int', lambda a: a.reshape(np.int64(3), 2)),
+    ):
+      with self.subTest(name):
+        r = reshape(x)
+        self.assertEqual(r.p, 3)
+        self.assertEqual(r.dtype, dtype)
+        # Row-major order: centers [[1, 3], [9, 2], [6, 0]].
+        np.testing.assert_array_equal(r.unit, [[1, 1], [1, 2], [2, 0]])
+        np.testing.assert_array_equal(r.valuation, [[0, 1], [2, 0], [1, 0]])
+        np.testing.assert_array_equal(
+            r.log_radius, [[-1.0, -jnp.inf], [-2.0, -3.0], [jnp.nan, -4.0]]
+        )
+
+    flat = x.reshape(-1)
+    np.testing.assert_array_equal(flat.unit, [1, 1, 1, 2, 2, 0])
+    np.testing.assert_array_equal(flat.valuation, [0, 1, 2, 0, 1, 0])
+
+    one = _array.array(jnp.asarray([9], dtype=dtype), log_radius=[-2.0], p=3)
+    scalar = one.reshape(())
+    self.assertEqual(scalar.shape, ())
+    np.testing.assert_array_equal(scalar.unit, 1)
+    np.testing.assert_array_equal(scalar.valuation, 2)
+    np.testing.assert_array_equal(scalar.log_radius, -2.0)
+
+  def test_transpose_method_and_t(self):
+    # At p = 3: 3 = 1 * 3, 9 = 1 * 3**2, 6 = 2 * 3.
+    x = _array.array(
+        [[1, 3, 2], [9, 0, 6]],
+        log_radius=[[-1.0, -jnp.inf, -2.0], [-3.0, jnp.nan, -4.0]],
+        p=3,
+    )
+    for name, transpose in (
+        ('T', lambda a: a.T),
+        ('no_axes', lambda a: a.transpose()),
+        ('none', lambda a: a.transpose(None)),
+        ('tuple', lambda a: a.transpose((1, 0))),
+        ('ints', lambda a: a.transpose(1, 0)),
+        ('numpy_ints', lambda a: a.transpose(np.int64(1), np.int64(0))),
+    ):
+      with self.subTest(name):
+        t = transpose(x)
+        self.assertEqual(t.p, 3)
+        # Transposed centers: [[1, 9], [3, 0], [2, 6]].
+        np.testing.assert_array_equal(t.unit, [[1, 1], [1, 0], [2, 2]])
+        np.testing.assert_array_equal(t.valuation, [[0, 2], [1, 0], [0, 1]])
+        np.testing.assert_array_equal(
+            t.log_radius, [[-1.0, -3.0], [-jnp.inf, jnp.nan], [-2.0, -4.0]]
+        )
+
+    # Element [i, j, k] = 6i + 2j + k moves to [k, i, j].
+    x3 = _array.array(np.arange(12).reshape(2, 3, 2), p=3)
+    np.testing.assert_array_equal(
+        x3.transpose(2, 0, 1).center,
+        [[[0, 2, 4], [6, 8, 10]], [[1, 3, 5], [7, 9, 11]]],
+    )
+
+  def test_t_of_1d_and_0d_returns_same_fields(self):
+    # 3 = 1 * 3 and 9 = 1 * 3**2.
+    for name, x, unit, valuation, log_radius in (
+        (
+            '1d',
+            _array.array([1, 3], log_radius=[-1.0, 1.0], p=3),
+            [1, 1],
+            [0, 1],
+            [-1.0, 1.0],
+        ),
+        ('0d', _array.array(9, log_radius=-2.0, p=3), 1, 2, -2.0),
+    ):
+      with self.subTest(name):
+        t = x.T
+        self.assertEqual(t.shape, x.shape)
+        np.testing.assert_array_equal(t.unit, unit)
+        np.testing.assert_array_equal(t.valuation, valuation)
+        np.testing.assert_array_equal(t.log_radius, log_radius)
+
+  @parameterized.parameters(*INT_DTYPES)
+  def test_getitem(self, dtype):
+    # At p = 3: 3 = 1 * 3, 9 = 1 * 3**2, 6 = 2 * 3.
+    x = _array.array(
+        jnp.array([[1, 3, 9, 2], [4, 5, 6, 0]], dtype=dtype),
+        log_radius=[[-1.0, -jnp.inf, -2.0, -3.0], [0.0, -1.0, jnp.nan, -4.0]],
+        p=3,
+    )
+    row = x[0]
+    self.assertEqual(row.p, 3)
+    self.assertEqual(row.dtype, dtype)
+    np.testing.assert_array_equal(row.unit, [1, 1, 1, 2])
+    np.testing.assert_array_equal(row.valuation, [0, 1, 2, 0])
+    np.testing.assert_array_equal(row.log_radius, [-1.0, -jnp.inf, -2.0, -3.0])
+
+    last = x[-1]
+    np.testing.assert_array_equal(last.unit, [4, 5, 2, 0])
+    np.testing.assert_array_equal(last.valuation, [0, 0, 1, 0])
+    np.testing.assert_array_equal(last.log_radius, [0.0, -1.0, jnp.nan, -4.0])
+
+    np.testing.assert_array_equal(x[:, :1].center, [[1], [4]])
+    strided = x[0, ::2]
+    np.testing.assert_array_equal(strided.unit, [1, 1])
+    np.testing.assert_array_equal(strided.valuation, [0, 2])
+    self.assertEqual(x[..., None].shape, (2, 4, 1))
+
+    swapped = x[jnp.array([1, 0])]
+    np.testing.assert_array_equal(swapped.unit, [[4, 5, 2, 0], [1, 1, 1, 2]])
+    np.testing.assert_array_equal(
+        swapped.valuation, [[0, 0, 1, 0], [0, 1, 2, 0]]
+    )
+    np.testing.assert_array_equal(
+        swapped.log_radius,
+        [[0.0, -1.0, jnp.nan, -4.0], [-1.0, -jnp.inf, -2.0, -3.0]],
+    )
+
+  def test_getitem_out_of_range_index_clamps(self):
+    # As with jax.Array, an out-of-range integer index clamps to the last
+    # element instead of raising IndexError. Row [4, 5, 6] = [4, 5, 2 * 3].
+    x = _array.array([[1, 2, 3], [4, 5, 6]], p=3)
+    clamped = x[5]
+    np.testing.assert_array_equal(clamped.unit, [4, 5, 2])
+    np.testing.assert_array_equal(clamped.valuation, [0, 0, 1])
+
+  def test_tangents_pass_through_indexing_and_shape_methods(self):
+    def indexed_log_radius(log_r):
+      a = _array.array([[1, 2], [4, 5]], log_radius=log_r, p=3)
+      return a.T.reshape(4)[1:3].log_radius
+
+    log_r0 = jnp.array([[-1.0, -2.0], [-3.0, -4.0]])
+    d_log_r = jnp.array([[1.5, -2.5], [3.5, -4.5]])
+    _, tan = jax.jvp(indexed_log_radius, (log_r0,), (d_log_r,))
+    # d_log_r.T flattens to [1.5, 3.5, -2.5, -4.5]; [1:3] keeps the middle two.
+    np.testing.assert_array_equal(tan, [3.5, -2.5])
+
+  def test_shape_and_indexing_errors(self):
+    x = _array.array(jnp.ones((2, 3), dtype=jnp.int32), p=3)
+    for name, fn in (
+        ('reshape_no_args', x.reshape),
+        ('reshape_bool', lambda: x.reshape(True, 6)),
+        ('reshape_wrong_size', lambda: x.reshape(5)),
+        ('transpose_wrong_length', lambda: x.transpose(0)),
+        ('transpose_bool', lambda: x.transpose(True)),
+        ('string_index', lambda: x['bad']),
+    ):
+      with self.subTest(name), self.assertRaises(TypeError):
+        fn()
+
+  def test_bool_raises(self):
+    for name, x in (
+        ('two_elements', _array.array([1, 2], p=3)),
+        ('one_element', _array.array([1], p=3)),
+        ('0d', _array.array(1, p=3)),
+    ):
+      with self.subTest(name):
+        with self.assertRaises(TypeError):
+          bool(x)
+        with self.assertRaises(TypeError):
+          if x:
+            pass
+
+  def test_iter_over_leading_axis(self):
+    # 1-D: [9, 6] = [1 * 3**2, 2 * 3] yields 0-D elements.
+    x1 = _array.array([9, 6], log_radius=[-1.0, -2.0], p=3)
+    items = list(x1)
+    self.assertLen(items, 2)
+    for i, (item, unit, valuation, log_radius) in enumerate(
+        zip(items, (1, 2), (2, 1), (-1.0, -2.0))
+    ):
+      with self.subTest(i=i):
+        self.assertIsInstance(item, _array.PArray)
+        self.assertEqual(item.p, 3)
+        self.assertEqual(item.shape, ())
+        np.testing.assert_array_equal(item.unit, unit)
+        np.testing.assert_array_equal(item.valuation, valuation)
+        np.testing.assert_array_equal(item.log_radius, log_radius)
+
+    # 2-D: [[1, 9], [3, 2]] yields rows of shape (2,).
+    rows = list(_array.array([[1, 9], [3, 2]], p=3))
+    self.assertLen(rows, 2)
+    np.testing.assert_array_equal(rows[0].unit, [1, 1])
+    np.testing.assert_array_equal(rows[0].valuation, [0, 2])
+    np.testing.assert_array_equal(rows[1].unit, [1, 2])
+    np.testing.assert_array_equal(rows[1].valuation, [1, 0])
+
+    a, b = x1
+    np.testing.assert_array_equal(a.unit, 1)
+    np.testing.assert_array_equal(b.unit, 2)
+
+    self.assertEqual(
+        list(_array.array(jnp.empty((0, 2), dtype=jnp.int32), p=3)), []
+    )
+
+    # A 0-D PArray is not iterable, as with jax.Array.
+    with self.assertRaises(TypeError):
+      iter(_array.array(1, p=3))
+
+  def test_shape_properties(self):
+    x = _array.array(jnp.ones((2, 3), jnp.int32), p=3)
+    self.assertEqual(x.ndim, 2)
+    self.assertEqual(x.size, 6)
+    self.assertLen(x, 2)
+    with self.assertRaises(TypeError):
+      _ = len(_array.array(1, p=3))
+
+  def test_sum_method(self):
+    x = _array.array(
+        [[1, 2, 3], [4, 5, 9]],
+        log_radius=[[-2.0, -jnp.inf, -1.0], [-3.0, -4.0, -jnp.inf]],
+        p=3,
+    )
+    # Sum 24 = 8 * 3; the log radius is the max over elements, -1.
+    total = x.sum()
+    np.testing.assert_array_equal(total.unit, 8)
+    np.testing.assert_array_equal(total.valuation, 1)
+    np.testing.assert_array_equal(total.log_radius, -1.0)
+
+    # Row sums [6, 18] = [2 * 3, 2 * 3**2].
+    row_sum = x.sum(axis=1, keepdims=True)
+    np.testing.assert_array_equal(row_sum.unit, [[2], [2]])
+    np.testing.assert_array_equal(row_sum.valuation, [[1], [2]])
+    np.testing.assert_array_equal(row_sum.log_radius, [[-1.0], [-3.0]])
+
+    # Column sums [5, 7, 12] = [5, 7, 4 * 3].
+    col_sum = x.sum(axis=np.int64(0))
+    np.testing.assert_array_equal(col_sum.unit, [5, 7, 4])
+    np.testing.assert_array_equal(col_sum.valuation, [0, 0, 1])
+    np.testing.assert_array_equal(col_sum.log_radius, [-2.0, -4.0, -1.0])
+
+
 if __name__ == '__main__':
   absltest.main()

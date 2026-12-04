@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
 import dataclasses
 import functools
+from typing import Any, SupportsIndex, cast
 
 import beartype
 import jax
@@ -181,6 +183,10 @@ class PArray:
   log_radius: jt.Float[jt.Array, '*N']
   p: int
 
+  # Makes NumPy binary operators (e.g. np_array @ x) defer to the reflected
+  # PArray method instead of building an object array of PArray elements.
+  __array_ufunc__ = None
+
   @property
   def center(self) -> jt.Int[jt.Array, '*N']:
     """Reconstructs the integer center u * p^v. Requires valuation >= 0."""
@@ -198,11 +204,63 @@ class PArray:
     return self.unit.shape
 
   @property
+  def ndim(self) -> int:
+    """Returns the number of dimensions of the array."""
+    return self.unit.ndim
+
+  @property
+  def size(self) -> int:
+    """Returns the total number of elements in the array."""
+    return self.unit.size
+
+  @property
   def dtype(self) -> jnp.dtype:
     """Returns the data type of the unit array."""
     return self.unit.dtype
 
-  # Imports of ops are inside the functions to avoid circular dependency.
+  @property
+  def T(self) -> PArray:  # pylint: disable=invalid-name
+    """Returns the array with its axes reversed."""
+    return self.transpose()
+
+  def __len__(self) -> int:
+    """Returns the length of the leading axis."""
+    return len(self.unit)
+
+  def __bool__(self) -> bool:
+    """Raises TypeError because truthiness of a disk is ambiguous."""
+    raise TypeError('The truth value of a PArray is ambiguous.')
+
+  def __iter__(self) -> Iterator[PArray]:
+    """Iterates over the leading axis, as `jax.Array` does."""
+    if self.ndim == 0:
+      raise TypeError('iteration over a 0-d PArray')
+    return (self[i] for i in range(len(self)))
+
+  def __getitem__(self, index: Any) -> PArray:
+    """Indexes or slices all fields together, preserving `p`.
+
+    Static integer, slice, `None`, and `...` indexing lowers to slicing and
+    reshaping; array indexing lowers to `gather`.
+
+    Args:
+      index: An integer, slice, `None`, `...`, or tuple/array index.
+
+    Returns:
+      The indexed or sliced `PArray`.
+    """
+    return PArray(
+        unit=self.unit[index],
+        valuation=self.valuation[index],
+        log_radius=self.log_radius[index],
+        p=self.p,
+    )
+
+  # These forwarding methods import ops locally to break the _array / ops import
+  # cycle. Because ops constructs and returns PArray instances, splitting out a
+  # field-only base class would either lose operators on op results or require
+  # generic type(x)(...) construction across ops; attaching methods at package
+  # init instead hides signatures from static type checkers without extra stubs.
   #
   # We do not add shape annotations for these wrappers, as such annotations only
   # get used in runtime type checking. We consolidate those in `ops`. Also see
@@ -224,6 +282,16 @@ class PArray:
 
   def __radd__(self, other: PArray | IntOperand['...']) -> PArray:
     return self.__add__(other)
+
+  def __matmul__(self, other: PArray | IntOperand['...']) -> PArray:
+    from padic_ml import ops
+
+    return ops.matmul(self, other)
+
+  def __rmatmul__(self, other: PArray | IntOperand['...']) -> PArray:
+    from padic_ml import ops
+
+    return ops.matmul(other, self)
 
   def __mul__(self, other: PArray | IntOperand['...']) -> PArray:
     from padic_ml import ops
@@ -252,6 +320,50 @@ class PArray:
     from padic_ml import ops
 
     return ops.subtract(other, self)
+
+  def sum(
+      self,
+      axis: SupportsIndex | Sequence[SupportsIndex] | None = None,
+      keepdims: bool = False,
+  ) -> PArray:
+    """Returns the ultrametric sum reduction along `axis`."""
+    from padic_ml import ops
+
+    return ops.sum(self, axis=axis, keepdims=keepdims)
+
+  def reshape(self, *shape: SupportsIndex | Sequence[SupportsIndex]) -> PArray:
+    """Returns a PArray with the same elements and the requested shape.
+
+    Args:
+      *shape: One int or sequence of ints, or separate ints, as in
+        `jax.Array.reshape`.
+    """
+    from padic_ml import ops
+
+    if not shape:
+      raise TypeError('reshape() takes at least 1 argument (0 given).')
+    if len(shape) == 1:
+      return ops.reshape(self, shape[0])
+    # Several arguments are separate dimensions, as in reshape(3, 2).
+    return ops.reshape(self, cast(tuple[SupportsIndex, ...], shape))
+
+  def transpose(
+      self, *axes: SupportsIndex | Sequence[SupportsIndex] | None
+  ) -> PArray:
+    """Returns a PArray with permuted axes.
+
+    Args:
+      *axes: One sequence of ints or `None` (reversing all axes), or separate
+        ints, as in `jax.Array.transpose`.
+    """
+    from padic_ml import ops
+
+    if not axes:
+      return ops.transpose(self, None)
+    if len(axes) == 1 and (axes[0] is None or isinstance(axes[0], Sequence)):
+      return ops.transpose(self, axes[0])
+    # Several arguments are separate axes, as in transpose(1, 0).
+    return ops.transpose(self, cast(tuple[SupportsIndex, ...], axes))
 
   # pylint: enable=g-import-not-at-top
 
