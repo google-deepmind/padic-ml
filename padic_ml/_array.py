@@ -248,6 +248,11 @@ class PArray:
 
     return ops.subtract(self, other)
 
+  def __rsub__(self, other: PArray | IntOperand['...']) -> PArray:
+    from padic_ml import ops
+
+    return ops.subtract(other, self)
+
   # pylint: enable=g-import-not-at-top
 
 

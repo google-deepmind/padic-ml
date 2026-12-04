@@ -193,6 +193,109 @@ def mod_add(a: jax.Array, b: jax.Array, bound: jax.Array) -> jax.Array:
   return jnp.where(a > room, (a - room) - 1, a + b)
 
 
+def _rescale_unit(
+    u: jax.Array,
+    eff_v: jax.Array,
+    v_common: jax.Array,
+    p: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Rescales `u` by p**(eff_v - v_common) exactly and modulo p**K.
+
+  Args:
+    u: Signed unit array in [-B, B].
+    eff_v: Effective valuation of `u` (equal to `v_common` where `u == 0`).
+    v_common: Target valuation <= `eff_v`.
+    p: Prime base >= 2.
+
+  Returns:
+    Tuple `(scaled, fits, mod_scaled)` where `scaled` is u * p**shift (exact
+    where `fits` is True), `fits` is a boolean array marking entries whose
+    shift is below K and whose rescaled value lies in [-B, B], and `mod_scaled`
+    is (u * p**shift) mod p**K in [0, B] (0 where shift >= K), with (K, B) from
+    `max_digits`.
+  """
+  digits, bound = max_digits(p, u.dtype)
+  max_shift = digits - 1
+  # Clamp before adding max_shift so v_max_kept stays in dtype; at the clamp,
+  # v_max_kept == iinfo.max >= eff_v, so eff_v > v_max_kept is False.
+  v_max_kept = (
+      jnp.minimum(v_common, jnp.iinfo(u.dtype).max - max_shift) + max_shift
+  )
+  dropped = eff_v > v_max_kept
+  # Mask dropped entries before subtracting so shift stays in [0, digits - 1].
+  shift = jnp.where(dropped, v_common, eff_v) - v_common
+  pow_p = jnp.asarray(p, u.dtype) ** shift
+
+  # bound // pow_p == p**(digits - shift) - 1 for 0 <= shift < digits.
+  max_unit = bound // pow_p
+  fits = ~dropped & (jnp.abs(u) <= max_unit)
+  scaled = u * pow_p
+
+  # Map negative units in [-bound, -1] into [1, bound] without computing
+  # p**digits = bound + 1, which overflows at p == 2.
+  res = jnp.where(u < 0, (u + bound) + 1, u)
+  # At shift == 0, res is already reduced and p**digits overflows at p == 2;
+  # for shift >= 1, max_unit + 1 == p**(digits - shift) <= bound.
+  divisor = jnp.minimum(max_unit, bound - 1) + 1
+  low_digits = jnp.where(shift == 0, res, res % divisor)
+  mod_scaled = jnp.where(dropped, 0, low_digits * pow_p)
+  return scaled, fits, mod_scaled
+
+
+def add_scaled_units(
+    u1: jax.Array,
+    v1: jax.Array,
+    u2: jax.Array,
+    v2: jax.Array,
+    p: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Sums u1 * p**v1 + u2 * p**v2 as a unit at a common valuation.
+
+  The common valuation `v_common` is the elementwise minimum of `v1` and `v2`,
+  ignoring the valuation of a zero unit. Returns the exact sum of the rescaled
+  units when both rescaled terms and their sum lie in [-B, B], where
+  B = p**K - 1 from `max_digits`. Otherwise returns the sum modulo p**K in
+  [0, B].
+
+  Args:
+    u1: First unit array in [-B, B].
+    v1: Valuation of the first operand.
+    u2: Second unit array in [-B, B].
+    v2: Valuation of the second operand.
+    p: Prime base >= 2.
+
+  Returns:
+    Tuple `(combined, reduced, v_common)` of the summed units in `u1.dtype`, a
+    boolean array marking entries that were reduced modulo p**K, and the common
+    valuation, so that the sum is combined * p**v_common (modulo
+    p**(v_common + K) where `reduced`).
+  """
+  digits, bound = max_digits(p, u1.dtype)
+  if digits == 0:
+    raise ValueError(f'No base-{p} digit fits in {u1.dtype}.')
+  # A zero operand adopts the other operand's valuation so its stored
+  # valuation 0 does not rescale the nonzero operand (0 + 0 already has v = 0).
+  eff_v1 = jnp.where(u1 == 0, v2, v1)
+  eff_v2 = jnp.where(u2 == 0, v1, v2)
+  v_common = jnp.minimum(eff_v1, eff_v2)
+  scaled_a, a_fits, mod_a = _rescale_unit(u1, eff_v1, v_common, p)
+  scaled_b, b_fits, mod_b = _rescale_unit(u2, eff_v2, v_common, p)
+
+  # Opposite-sign terms in [-bound, bound] always sum inside [-bound, bound];
+  # same-sign terms check |scaled_a| <= bound - |scaled_b| to avoid overflow.
+  same_sign = ((scaled_a > 0) & (scaled_b > 0)) | (
+      (scaled_a < 0) & (scaled_b < 0)
+  )
+  sum_fits = ~same_sign | (jnp.abs(scaled_a) <= bound - jnp.abs(scaled_b))
+  within_bound = a_fits & b_fits & sum_fits
+
+  bound_arr = jnp.asarray(bound, u1.dtype)
+  combined = jnp.where(
+      within_bound, scaled_a + scaled_b, mod_add(mod_a, mod_b, bound_arr)
+  )
+  return combined, ~within_bound, v_common
+
+
 def mod_multiply(
     a: jax.Array, b: jax.Array, p: int, digits: int, bound: int
 ) -> jax.Array:

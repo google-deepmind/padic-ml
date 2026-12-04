@@ -10,6 +10,10 @@ Precision Convention:
   - Exception: `log_radius`, and so `absolute`, is float32 for every unit
     dtype, even under `jax_enable_x64`. The reason is at `_LOG_RADIUS_DTYPE`
     in `_array.py`.
+- Eager Python `int` operands outside the target integer dtype raise
+  `OverflowError`. Under `jax.jit`, a weakly typed integer tracer wider than
+  the target dtype is reduced modulo `p**K` and widens `log_radius` instead of
+  wrapping.
 - Tests run twice, by default and with `JAX_ENABLE_X64=1` (see
   `CONTRIBUTING.md`). Parameterize precision-sensitive tests over explicit
   dtypes rather than toggling `jax.enable_x64` inside a test. Enter

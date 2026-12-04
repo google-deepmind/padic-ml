@@ -319,6 +319,222 @@ class ModularNumericsTest(parameterized.TestCase):
     expected = [int(x) % modulus for x in xs]
     np.testing.assert_array_equal(actual, expected)
 
+  @parameterized.named_parameters(
+      # 10 + 2 * 3 = 16 <= 80.
+      dict(
+          testcase_name='exact_within_bound',
+          p=3,
+          u1=10,
+          v1=0,
+          u2=2,
+          v2=1,
+          expected_unit=16,
+          expected_v_common=0,
+          expected_reduced=False,
+      ),
+      # 80 + (-80) = 0, exact cancellation within [-80, 80].
+      dict(
+          testcase_name='opposite_signs_cancel_within_bound',
+          p=3,
+          u1=80,
+          v1=0,
+          u2=-80,
+          v2=0,
+          expected_unit=0,
+          expected_v_common=0,
+          expected_reduced=False,
+      ),
+      # 80 + 2 = 82 > 80; 82 mod 81 = 1.
+      dict(
+          testcase_name='sum_above_bound_reduces_mod_p_to_k',
+          p=3,
+          u1=80,
+          v1=0,
+          u2=2,
+          v2=0,
+          expected_unit=1,
+          expected_v_common=0,
+          expected_reduced=True,
+      ),
+      # 1 + 40 * 3 = 121 > 80; 121 mod 81 = 40.
+      dict(
+          testcase_name='scaled_term_above_bound_reduces_mod_p_to_k',
+          p=3,
+          u1=1,
+          v1=0,
+          u2=40,
+          v2=1,
+          expected_unit=40,
+          expected_v_common=0,
+          expected_reduced=True,
+      ),
+      # Shift 5 >= K = 4 drops 1 * 3**5 modulo 81, leaving 1.
+      dict(
+          testcase_name='shift_at_least_k_drops_higher_valuation_term',
+          p=3,
+          u1=1,
+          v1=0,
+          u2=1,
+          v2=5,
+          expected_unit=1,
+          expected_v_common=0,
+          expected_reduced=True,
+      ),
+      # Shift 127 - 125 = 2 near int8 max: 1 + 1 * 3**2 = 10 <= 80.
+      dict(
+          testcase_name='valuations_near_dtype_max_keep_small_shift',
+          p=3,
+          u1=1,
+          v1=125,
+          u2=1,
+          v2=127,
+          expected_unit=10,
+          expected_v_common=125,
+          expected_reduced=False,
+      ),
+      # Base 2 (K = 7, bound = 127, mod = 128): -1 + (-127) = -128 == 0 mod 128.
+      dict(
+          testcase_name='base_2_negative_units_at_zero_shift',
+          p=2,
+          u1=-1,
+          v1=0,
+          u2=-127,
+          v2=0,
+          expected_unit=0,
+          expected_v_common=0,
+          expected_reduced=True,
+      ),
+      # Single-digit capacity K = 1 (p = 13, bound = 12, mod = 13):
+      # 5 + 7 = 12 <= 12 stays exact.
+      dict(
+          testcase_name='k1_exact_within_bound',
+          p=13,
+          u1=5,
+          v1=0,
+          u2=7,
+          v2=0,
+          expected_unit=12,
+          expected_v_common=0,
+          expected_reduced=False,
+      ),
+      # K = 1: 10 + 5 = 15 > 12 reduces to 15 mod 13 = 2.
+      dict(
+          testcase_name='k1_sum_above_bound_reduces',
+          p=13,
+          u1=10,
+          v1=0,
+          u2=5,
+          v2=0,
+          expected_unit=2,
+          expected_v_common=0,
+          expected_reduced=True,
+      ),
+      # K = 1: shift 1 >= K drops 3 * 13; -4 + 3 * 13 = 35 == 9 (mod 13).
+      dict(
+          testcase_name='k1_shift_drops_higher_valuation_term',
+          p=13,
+          u1=-4,
+          v1=0,
+          u2=3,
+          v2=1,
+          expected_unit=9,
+          expected_v_common=0,
+          expected_reduced=True,
+      ),
+      # Negative valuations: 1 + 2 * 3**2 = 19 <= 80.
+      dict(
+          testcase_name='negative_valuations_exact',
+          p=3,
+          u1=1,
+          v1=-5,
+          u2=2,
+          v2=-3,
+          expected_unit=19,
+          expected_v_common=-5,
+          expected_reduced=False,
+      ),
+      # Negative valuations near int8 min (-128): shift 2 stays exact.
+      dict(
+          testcase_name='negative_valuations_near_dtype_min_exact',
+          p=3,
+          u1=1,
+          v1=-128,
+          u2=2,
+          v2=-126,
+          expected_unit=19,
+          expected_v_common=-128,
+          expected_reduced=False,
+      ),
+      # Gap 100 - (-50) = 150 exceeds int8 max: clamps and drops 1 * 3**150.
+      dict(
+          testcase_name='negative_to_positive_valuation_large_gap',
+          p=3,
+          u1=2,
+          v1=-50,
+          u2=1,
+          v2=100,
+          expected_unit=2,
+          expected_v_common=-50,
+          expected_reduced=True,
+      ),
+      # Negative valuations near int8 min with gap 8 >= K = 4: -2 == 79 mod 81.
+      dict(
+          testcase_name='negative_valuations_near_dtype_min_drops_term',
+          p=3,
+          u1=-2,
+          v1=-128,
+          u2=1,
+          v2=-120,
+          expected_unit=79,
+          expected_v_common=-128,
+          expected_reduced=True,
+      ),
+      # A zero unit does not lower v_common: 0 * 3**0 + 1 * 3**5 is 1 at v = 5.
+      dict(
+          testcase_name='zero_unit_takes_other_valuation',
+          p=3,
+          u1=0,
+          v1=0,
+          u2=1,
+          v2=5,
+          expected_unit=1,
+          expected_v_common=5,
+          expected_reduced=False,
+      ),
+  )
+  def test_add_scaled_units(
+      self,
+      p,
+      u1,
+      v1,
+      u2,
+      v2,
+      expected_unit,
+      expected_v_common,
+      expected_reduced,
+  ):
+    """Checks u1 * p**v1 + u2 * p**v2 == combined * p**v_common in int8.
+
+    In int8, p = 3 has K = 4 (bound = 80, mod = 81), p = 2 has K = 7
+    (bound = 127, mod = 128), and p = 13 has K = 1 (bound = 12, mod = 13).
+    v_common is min(v1, v2) over nonzero units. Sums outside [-bound, bound]
+    reduce modulo p**K and set reduced=True.
+    """
+    combined, reduced, v_common = _numerics.add_scaled_units(
+        jnp.int8(u1), jnp.int8(v1), jnp.int8(u2), jnp.int8(v2), p
+    )
+
+    self.assertEqual(combined.dtype, jnp.int8)
+    np.testing.assert_array_equal(combined, jnp.int8(expected_unit))
+    np.testing.assert_array_equal(reduced, expected_reduced)
+    np.testing.assert_array_equal(v_common, jnp.int8(expected_v_common))
+
+  def test_add_scaled_units_raises_when_no_digit_fits(self):
+    # p = 131 exceeds iinfo(int8).max = 127, so max_digits(131, int8) == (0, 0).
+    zero = jnp.int8(0)
+    with self.assertRaises(ValueError):
+      _numerics.add_scaled_units(zero, zero, zero, zero, p=131)
+
 
 if __name__ == '__main__':
   absltest.main()

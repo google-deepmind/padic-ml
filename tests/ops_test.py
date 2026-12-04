@@ -128,12 +128,115 @@ class OpsTest(absltest.TestCase):
     self.assertEqual(res_point.valuation, 0)
     self.assertEqual(res_point.log_radius, -2.0)
 
-    # Two positive radii disks should raise NotImplementedError:
-    c = pml.array(3, log_radius=-1.0, p=3)
-    with self.assertRaises(NotImplementedError):
-      _ = a + c
-    with self.assertRaises(NotImplementedError):
-      ops.add(a, c)
+  def test_add_mismatched_primes_raises(self):
+    with self.assertRaises(ValueError):
+      _ = pml.array(5, p=3) + pml.array(3, p=5)
+
+  def test_add_and_subtract_disk_identities(self):
+    with self.subTest('positive_radius_disks'):
+      # D(5, 1/9) + D(3, 1/3) = D(8, 1/3) at p = 3.
+      a = pml.array(5, log_radius=-2.0, p=3)
+      c = pml.array(3, log_radius=-1.0, p=3)
+      for res in (a + c, ops.add(a, c)):
+        np.testing.assert_array_equal(res.unit, 8)
+        np.testing.assert_array_equal(res.valuation, 0)
+        np.testing.assert_array_equal(res.log_radius, -1.0)
+
+    with self.subTest('negative_valuation_disks'):
+      # D(1/3, 1/9) + D(2/3, 1/27) = D(1, 1/9) at p = 3.
+      total = pml.array(unit=1, valuation=-1, log_radius=-2.0, p=3) + pml.array(
+          unit=2, valuation=-1, log_radius=-3.0, p=3
+      )
+      np.testing.assert_array_equal(total.unit, 1)
+      np.testing.assert_array_equal(total.valuation, 0)
+      np.testing.assert_array_equal(total.log_radius, -2.0)
+
+    with self.subTest('negative_valuation_and_int'):
+      # 2/27 + 1 = 29/27 at p = 3.
+      frac = pml.array(unit=2, valuation=-3, p=3) + 1
+      np.testing.assert_array_equal(frac.unit, 29)
+      np.testing.assert_array_equal(frac.valuation, -3)
+      self.assertTrue(ops.ispadic(frac))
+
+    with self.subTest('identical_disk_subtraction'):
+      # Independent disk subtraction D(1, 1/3) - D(1, 1/3) = D(0, 1/3).
+      disk = pml.array(1, log_radius=-1.0, p=3)
+      diff = disk - disk
+      np.testing.assert_array_equal(diff.unit, 0)
+      np.testing.assert_array_equal(diff.valuation, 0)
+      np.testing.assert_array_equal(diff.log_radius, -1.0)
+      self.assertFalse(ops.ispadic(diff))
+
+  def test_add_zero_operand_defers_valuation(self):
+    # 3**40 exceeds int32, so adding 0 (stored with valuation 0) to 3**40 must
+    # not rescale 3**40 down to valuation 0.
+    high = pml.array(unit=jnp.int32(1), valuation=jnp.int32(40), p=3)
+    for log_r in (-jnp.inf, -2.0):
+      with self.subTest(log_radius=log_r):
+        zero = pml.array(jnp.int32(0), log_radius=log_r, p=3)
+        for res in (zero + high, high + zero):
+          np.testing.assert_array_equal(res.unit, 1)
+          np.testing.assert_array_equal(res.valuation, 40)
+          np.testing.assert_array_equal(res.log_radius, log_r)
+
+  def test_add_large_valuation_gap_widens_disk(self):
+    with self.subTest('int32_gap_beyond_k'):
+      # In int32 at p = 3 (K = 19), 3**20 overflows int32 to a negative value.
+      # Here ops.add drops the 3**20 term modulo 3**19 and widens the radius to
+      # 3**-19.
+      one = pml.array(jnp.int32(1), p=3)
+      high = pml.array(unit=jnp.int32(1), valuation=jnp.int32(20), p=3)
+      for res in (one + high, high + one):
+        np.testing.assert_array_equal(res.unit, 1)
+        np.testing.assert_array_equal(res.valuation, 0)
+        np.testing.assert_array_equal(res.log_radius, -19.0)
+
+    with self.subTest('int8_gap_above_dtype_max'):
+      # In int8, the valuation gap 100 - (-50) = 150 overflows int8 to -106.
+      # Here ops.add clamps the gap before shifting, dropping the 3**100 term
+      # and widening log_radius to -(-50 + 4) = 46.
+      pos_v = pml.array(unit=jnp.int8(1), valuation=jnp.int8(100), p=3)
+      neg_v = pml.array(unit=jnp.int8(2), valuation=jnp.int8(-50), p=3)
+      for res in (pos_v + neg_v, neg_v + pos_v):
+        np.testing.assert_array_equal(res.unit, 2)
+        np.testing.assert_array_equal(res.valuation, -50)
+        np.testing.assert_array_equal(res.log_radius, 46.0)
+
+  def test_add_batched_mixed_points_and_disks(self):
+    # Tests four batched cases: disk + disk, point + point, exact zero + disk,
+    # and point + disk (7 + D(2, 1/3) = D(1 * 3**2, 1/3)).
+    a = pml.array(
+        [5, 1, 0, 7], log_radius=[-2.0, -jnp.inf, -jnp.inf, -jnp.inf], p=3
+    )
+    b = pml.array([2, 2, 4, 2], log_radius=[-1.0, -jnp.inf, -3.0, -1.0], p=3)
+
+    res = ops.add(a, b)
+
+    np.testing.assert_array_equal(res.unit, [7, 1, 4, 1])
+    np.testing.assert_array_equal(res.valuation, [0, 1, 0, 2])
+    np.testing.assert_array_equal(res.log_radius, [-1.0, -jnp.inf, -3.0, -1.0])
+
+  def test_add_and_subtract_broadcast_shapes(self):
+    col = pml.array([[1], [5]], log_radius=[[-1.0], [-jnp.inf]], p=3)
+    row = pml.array([2, 3, 4], log_radius=[-2.0, -jnp.inf, -1.0], p=3)
+
+    with self.subTest(op='add'):
+      added = col + row
+      self.assertEqual(added.shape, (2, 3))
+      np.testing.assert_array_equal(added.unit, [[1, 4, 5], [7, 8, 1]])
+      np.testing.assert_array_equal(added.valuation, [[1, 0, 0], [0, 0, 2]])
+      np.testing.assert_array_equal(
+          added.log_radius, [[-1.0, -1.0, -1.0], [-2.0, -jnp.inf, -1.0]]
+      )
+
+    with self.subTest(op='subtract'):
+      diff = col - row
+      self.assertEqual(diff.shape, (2, 3))
+      np.testing.assert_array_equal(diff.unit, [[-1, -2, -1], [1, 2, 1]])
+      np.testing.assert_array_equal(diff.valuation, [[0, 0, 1], [1, 0, 0]])
+      np.testing.assert_array_equal(
+          diff.log_radius, [[-1.0, -1.0, -1.0], [-2.0, -jnp.inf, -1.0]]
+      )
 
   def test_commutativity(self):
     """Addition is commutative: a+b == b+a in unit, valuation, and log_radius."""
@@ -338,25 +441,314 @@ class IntOperandTest(parameterized.TestCase):
   @parameterized.parameters(*INT_DTYPES)
   def test_python_int_operand_keeps_dtype(self, dtype):
     x = pml.array(jnp.asarray(5, dtype=dtype), p=3)
-    for result in (x * 2, 2 * x, -x, x * 9):
-      self.assertEqual(result.unit.dtype, dtype)
-      self.assertEqual(result.valuation.dtype, dtype)
-      self.assertEqual(result.log_radius.dtype, jnp.float32)
+    cases = (
+        ('add_right', lambda: x + 4),
+        ('add_left', lambda: 4 + x),
+        ('sub_right', lambda: x - 2),
+        ('sub_left', lambda: 2 - x),
+        ('mul_right', lambda: x * 2),
+        ('mul_left', lambda: 2 * x),
+        ('neg', lambda: -x),
+        ('mul_power_of_p', lambda: x * 9),
+    )
+    for name, call in cases:
+      with self.subTest(op=name):
+        result = call()
+        self.assertEqual(result.unit.dtype, dtype)
+        self.assertEqual(result.valuation.dtype, dtype)
+        self.assertEqual(result.log_radius.dtype, jnp.float32)
 
-  def test_python_int_operand_beyond_dtype_raises(self):
-    # Cast to int8, 1000 would wrap to -24 and 2**20 to 0, an exact zero.
+  @parameterized.named_parameters(
+      ('add_right', lambda a, b: a + b),
+      ('add_left', lambda a, b: b + a),
+      ('sub_right', lambda a, b: a - b),
+      ('sub_left', lambda a, b: b - a),
+      ('mul_right', lambda a, b: a * b),
+      ('mul_left', lambda a, b: b * a),
+  )
+  def test_python_int_operand_beyond_dtype_raises(self, op):
+    # Converting 1000 and 2**20 to int8 without checking would wrap them to -24
+    # and 0.
     x = pml.array(jnp.asarray(5, dtype=jnp.int8), p=3)
-    for big in (1000, 2**20):
-      with self.assertRaises(OverflowError):
-        _ = x * big
-      with self.assertRaises(OverflowError):
-        _ = big * x
+    for big in (128, -129, 1000, 2**20):
+      with self.subTest(big=big), self.assertRaises(OverflowError):
+        op(x, big)
+
+  @parameterized.named_parameters(
+      ('python_int', False),
+      ('int8_array', True),
+  )
+  def test_subtract_dtype_minimum_does_not_wrap(self, as_array):
+    # In int8, -(-128) wraps to -128 in integer arithmetic and +128 overflows
+    # int8 as a Python int; negating after decomposition gives +1 * 2**7.
+    zero = pml.array(jnp.asarray(0, dtype=jnp.int8), p=2)
+    subtrahend = jnp.int8(-128) if as_array else -128
+
+    diff = zero - subtrahend
+
+    self.assertEqual(diff.dtype, jnp.int8)
+    np.testing.assert_array_equal(diff.unit, 1)
+    np.testing.assert_array_equal(diff.valuation, 7)
+    np.testing.assert_array_equal(diff.log_radius, -np.inf)
+
+  @parameterized.named_parameters(
+      ('rsub_operator', lambda x: 2 - x, -1, 1, -2.0),
+      ('sub_operator_control', lambda x: x - 2, 1, 1, -2.0),
+      ('ops_add', lambda x: ops.add(4, x), 1, 2, -2.0),
+      ('ops_multiply', lambda x: ops.multiply(9, x), 5, 2, -4.0),
+      ('ops_subtract', lambda x: ops.subtract(14, x), 1, 2, -2.0),
+      ('ops_subtract_control', lambda x: ops.subtract(x, 14), -1, 2, -2.0),
+  )
+  def test_int_first_operands(self, op, unit, valuation, log_radius):
+    x = pml.array(jnp.asarray(5, dtype=jnp.int8), log_radius=-2.0, p=3)
+
+    result = op(x)
+
+    self.assertEqual(result.dtype, jnp.int8)
+    np.testing.assert_array_equal(result.unit, unit)
+    np.testing.assert_array_equal(result.valuation, valuation)
+    np.testing.assert_array_equal(result.log_radius, log_radius)
+
+  @parameterized.named_parameters(
+      ('add_arrays', lambda: ops.add(jnp.array([1, 2]), jnp.array([3, 4]))),
+      ('multiply_ints', lambda: ops.multiply(1, 2)),
+      ('subtract_ints', lambda: ops.subtract(1, 2)),
+  )
+  def test_both_int_operands_raise(self, call):
+    with self.assertRaises(ValueError):
+      call()
+
+  @parameterized.named_parameters(
+      # Decomposed in int8 (K = 4 digits for p = 3), 100 would reduce to
+      # D(19, 3**-4).
+      dict(
+          testcase_name='add_reduces_in_narrow',
+          p=3,
+          dtype=jnp.int16,
+          op=lambda x, y: x + y,
+          x_center=0,
+          y_center=100,
+          expected=100,
+      ),
+      dict(
+          testcase_name='radd_reduces_in_narrow',
+          p=3,
+          dtype=jnp.int16,
+          op=lambda x, y: y + x,
+          x_center=0,
+          y_center=100,
+          expected=100,
+      ),
+      dict(
+          testcase_name='sub_reduces_in_narrow',
+          p=3,
+          dtype=jnp.int16,
+          op=lambda x, y: x - y,
+          x_center=0,
+          y_center=100,
+          expected=-100,
+      ),
+      dict(
+          testcase_name='rsub_reduces_in_narrow',
+          p=3,
+          dtype=jnp.int16,
+          op=lambda x, y: y - x,
+          x_center=0,
+          y_center=100,
+          expected=100,
+      ),
+      dict(
+          testcase_name='mul_reduces_in_narrow',
+          p=3,
+          dtype=jnp.int16,
+          op=lambda x, y: x * y,
+          x_center=1,
+          y_center=100,
+          expected=100,
+      ),
+      # No base-131 digit fits in int8, so converting 1 to a PArray at int8
+      # raises ValueError.
+      dict(
+          testcase_name='add_no_narrow_digit',
+          p=131,
+          dtype=jnp.int32,
+          op=lambda x, y: x + y,
+          x_center=0,
+          y_center=1,
+          expected=1,
+      ),
+      dict(
+          testcase_name='mul_no_narrow_digit',
+          p=131,
+          dtype=jnp.int32,
+          op=lambda x, y: y * x,
+          x_center=1,
+          y_center=1,
+          expected=1,
+      ),
+  )
+  def test_narrower_int_array_operand_widens(
+      self, p, dtype, op, x_center, y_center, expected
+  ):
+    x = pml.array(jnp.asarray(x_center, dtype=dtype), p=p)
+
+    result = op(x, jnp.int8(y_center))
+
+    self.assertEqual(result.dtype, dtype)
+    np.testing.assert_array_equal(result.center, expected)
+    np.testing.assert_array_equal(result.log_radius, -np.inf)
+
+  def test_mixed_dtype_parray_operands_widen_to_common_dtype(self):
+    narrow = pml.array(jnp.int8(5), log_radius=-2.0, p=3)
+    wide = pml.array(jnp.int16(100), log_radius=-3.0, p=3)
+    cases = (
+        ('add', lambda: ops.add(narrow, wide), 35, 1, -2.0),
+        ('multiply', lambda: ops.multiply(narrow, wide), 500, 0, -2.0),
+        ('subtract', lambda: ops.subtract(wide, narrow), 95, 0, -2.0),
+    )
+    for name, call, unit, valuation, log_radius in cases:
+      with self.subTest(op=name):
+        result = call()
+        self.assertEqual(result.dtype, jnp.int16)
+        self.assertEqual(result.valuation.dtype, jnp.int16)
+        np.testing.assert_array_equal(result.unit, unit)
+        np.testing.assert_array_equal(result.valuation, valuation)
+        np.testing.assert_array_equal(result.log_radius, log_radius)
+
+  def test_weak_int_beyond_narrow_dtype_truncates_not_wraps(self):
+    # In int8 at p = 3 (K = 4, M = 81, B = 80), oversized weakly typed integer
+    # tracers (such as Python ints passed to jax.jit) decompose at their wider
+    # width and reduce modulo 81 with widened log_radius instead of wrapping.
+    pa8 = pml.array(jnp.asarray(5, dtype=jnp.int8), p=3)
+    zero8 = pml.array(jnp.asarray(0, dtype=jnp.int8), p=3)
+
+    # 200 == 38 (mod 81), -200 == 43 (mod 81), 600 = 200 * 3**1 -> (38, 1, -5),
+    # 243 = 1 * 3**5 and -243 = -1 * 3**5 fit in int8 exactly.
+    cases = (
+        ('add_pos_jit', lambda: jax.jit(ops.add)(pa8, 200), 43, 0, -4.0),
+        (
+            'add_pos_operator_jit',
+            lambda: jax.jit(lambda a, b: a + b)(pa8, 200),
+            43,
+            0,
+            -4.0,
+        ),
+        ('add_pos_left_jit', lambda: jax.jit(ops.add)(200, pa8), 43, 0, -4.0),
+        (
+            'add_pos_weak_array',
+            lambda: ops.add(pa8, jnp.asarray(200)),
+            43,
+            0,
+            -4.0,
+        ),
+        (
+            'add_pos_exact_pow',
+            lambda: jax.jit(ops.add)(zero8, 243),
+            1,
+            5,
+            -np.inf,
+        ),
+        (
+            'add_pos_nonzero_val_reduced',
+            lambda: jax.jit(ops.add)(zero8, 600),
+            38,
+            1,
+            -5.0,
+        ),
+        ('add_neg_jit', lambda: jax.jit(ops.add)(pa8, -200), 16, 1, -4.0),
+        (
+            'add_neg_weak_array',
+            lambda: ops.add(pa8, jnp.asarray(-200)),
+            16,
+            1,
+            -4.0,
+        ),
+        (
+            'add_neg_exact_pow',
+            lambda: jax.jit(ops.add)(zero8, -243),
+            -1,
+            5,
+            -np.inf,
+        ),
+        ('mul_pos_jit', lambda: jax.jit(ops.multiply)(pa8, 200), 28, 0, -4.0),
+        (
+            'mul_pos_left_jit',
+            lambda: jax.jit(ops.multiply)(200, pa8),
+            28,
+            0,
+            -4.0,
+        ),
+        (
+            'mul_pos_exact_pow',
+            lambda: jax.jit(ops.multiply)(pa8, 243),
+            5,
+            5,
+            -np.inf,
+        ),
+        ('mul_neg_jit', lambda: jax.jit(ops.multiply)(pa8, -200), 53, 0, -4.0),
+        (
+            'mul_neg_exact_pow',
+            lambda: jax.jit(ops.multiply)(pa8, -243),
+            -5,
+            5,
+            -np.inf,
+        ),
+        ('sub_pos_jit', lambda: jax.jit(ops.subtract)(pa8, 200), -11, 1, -4.0),
+        (
+            'sub_pos_left_jit',
+            lambda: jax.jit(ops.subtract)(200, pa8),
+            11,
+            1,
+            -4.0,
+        ),
+        (
+            'sub_pos_exact_pow',
+            lambda: jax.jit(ops.subtract)(zero8, 243),
+            -1,
+            5,
+            -np.inf,
+        ),
+        ('sub_neg_jit', lambda: jax.jit(ops.subtract)(pa8, -200), -38, 0, -4.0),
+        (
+            'sub_neg_exact_pow',
+            lambda: jax.jit(ops.subtract)(zero8, -243),
+            1,
+            5,
+            -np.inf,
+        ),
+    )
+    for name, call, unit, valuation, log_radius in cases:
+      with self.subTest(case=name):
+        got = call()
+        self.assertEqual(got.dtype, jnp.int8)
+        self.assertEqual(got.valuation.dtype, jnp.int8)
+        np.testing.assert_array_equal(got.unit, jnp.int8(unit))
+        np.testing.assert_array_equal(got.valuation, jnp.int8(valuation))
+        np.testing.assert_array_equal(got.log_radius, jnp.float32(log_radius))
+
+  @parameterized.named_parameters(
+      ('python_bool', lambda: True),
+      ('bool', lambda: jnp.bool_(True)),
+      ('bool_array', lambda: jnp.array([True, False])),
+      ('uint8', lambda: jnp.uint8(1)),
+      ('uint16_array', lambda: jnp.array([1, 2], dtype=jnp.uint16)),
+      ('host_int64_array', lambda: np.array([2**40])),
+  )
+  def test_non_signed_or_host_array_operand_raises(self, make_operand):
+    # Python bool is rejected in _coerce_parrays; non-signed and host arrays
+    # fail jt.Int type checking before any widening.
+    x = pml.array(jnp.asarray(0, dtype=jnp.int16), p=3)
+    operand = make_operand()
+    for name, op in (
+        ('add', ops.add),
+        ('multiply', ops.multiply),
+        ('subtract', ops.subtract),
+    ):
+      with self.subTest(op=name), self.assertRaises(TypeError):
+        op(x, operand)
 
 
-# Every public op, with a case for each static branch. `add` and `subtract`
-# between two PArrays branch in Python on `ispadic`, which fails for arrays of
-# more than one element and under tracing, so they are listed with integer
-# operands only.
+# Every public op, with a case for each static branch.
 _OP_CASES = (
     ('array', lambda x: pml.array(x.center, log_radius=x.log_radius, p=x.p)),
     (
@@ -367,8 +759,11 @@ _OP_CASES = (
     ),
     ('absolute', ops.absolute),
     ('ispadic', ops.ispadic),
+    ('add', lambda x: x + x),
     ('add_int', lambda x: x + 4),
+    ('subtract', lambda x: x - x),
     ('subtract_int', lambda x: x - 2),
+    ('rsubtract_int', lambda x: 2 - x),
     ('multiply', lambda x: x * x),
     ('multiply_int', lambda x: x * -1),
     ('negative', lambda x: -x),
@@ -450,6 +845,21 @@ class JitTest(parameterized.TestCase):
         )
 
 
+# Hand-derived (digits, bound) tables so limit tests do not query pml.pinfo as
+# their own oracle.
+_INT8_DIGITS_AND_BOUND = {
+    2: (7, 127),
+    3: (4, 80),
+    13: (1, 12),
+}
+_P3_DIGITS = {
+    jnp.int8: 4,
+    jnp.int16: 9,
+    jnp.int32: 19,
+    jnp.int64: 39,
+}
+
+
 class DtypeLimitsTest(parameterized.TestCase):
   """Tests unit reduction and radius widening outside pinfo bounds [-B, B]."""
 
@@ -498,7 +908,7 @@ class DtypeLimitsTest(parameterized.TestCase):
     # radius 3**-K while the binomial expansion contributes
     # max(|2B|_3 * r, r**2) = r. At r = 3**-(K + 5), 3**-K dominates; at
     # r = 1/3, the binomial radius dominates.
-    k = pml.pinfo(3, dtype).digits
+    k = _P3_DIGITS[dtype]
     unit = jnp.asarray(3**k - 1, dtype=dtype)
 
     # Negative control: in fixed-width arithmetic, B * B overflows dtype to an
@@ -518,7 +928,7 @@ class DtypeLimitsTest(parameterized.TestCase):
     # D(B, r)**3 at p = 3 has B**3 == B (mod 3**K), so unit reduction
     # contributes log_radius -K while the binomial expansion contributes
     # max(log_r - 1, 2 * log_r - 1, 3 * log_r) from v_3(comb(3, 1)) = 1.
-    k = pml.pinfo(3, dtype).digits
+    k = _P3_DIGITS[dtype]
     bound = 3**k - 1
     u_bound = jnp.asarray(bound, dtype=dtype)
     u_near = jnp.asarray(bound - 1, dtype=dtype)
@@ -566,8 +976,7 @@ class DtypeLimitsTest(parameterized.TestCase):
   def test_every_int8_product(self, p):
     # Exhaustive check of all 256 x 256 int8 pairs against Python ints across
     # odd K = 7 (p = 2), even K = 4 (p = 3), and single-digit K = 1 (p = 13).
-    k = pml.pinfo(p, jnp.int8).digits
-    bound = p**k - 1
+    k, bound = _INT8_DIGITS_AND_BOUND[p]
     values = np.arange(-128, 128, dtype=np.int8)
     grid_x, grid_y = np.meshgrid(values, values, indexing='ij')
 
@@ -608,7 +1017,59 @@ class DtypeLimitsTest(parameterized.TestCase):
         failures.append((x, y, u, v, log_r))
     self.assertEqual(failures, [])
 
-  def test_valuation_overflow_sets_nan_log_radius(self):
+  @parameterized.parameters(2, 3, 13)
+  def test_every_int8_sum(self, p):
+    # Exhaustive check of all 256 x 256 int8 sums against Python ints across
+    # odd K = 7 (p = 2), even K = 4 (p = 3), and single-digit K = 1 (p = 13).
+    digits, bound = _INT8_DIGITS_AND_BOUND[p]
+    values = np.arange(-128, 128, dtype=np.int8)
+    grid_x, grid_y = np.meshgrid(values, values, indexing='ij')
+
+    total = ops.add(
+        pml.array(jnp.asarray(grid_x), p=p),
+        pml.array(jnp.asarray(grid_y), p=p),
+    )
+    self.assertEqual(total.dtype, jnp.int8)
+
+    # Sums with x, y, and x + y in [-B, B] must stay exact; sums where a shared
+    # factor of p keeps the unit in [-B, B] may also stay exact. Any widened
+    # result must be a canonical disk containing x + y with integer log_radius
+    # in [-2K, -K].
+    columns = (
+        grid_x,
+        grid_y,
+        total.unit,
+        total.valuation,
+        total.log_radius,
+    )
+    failures = []
+    for x, y, u, v, log_r in zip(
+        *(np.asarray(c).ravel().tolist() for c in columns)
+    ):
+      ref_u, ref_v = x + y, 0
+      while ref_u != 0 and ref_u % p == 0:
+        ref_u, ref_v = ref_u // p, ref_v + 1
+      if abs(x) <= bound and abs(y) <= bound and abs(x + y) <= bound:
+        ok = (u, v, log_r) == (ref_u, ref_v, -math.inf)
+      elif log_r == -math.inf:
+        ok = (u, v) == (ref_u, ref_v) and abs(u) <= bound
+      else:
+        neg_log_r = int(-log_r)
+        canonical_center = (u == 0 and v == 0) or (
+            u % p != 0 and 0 <= v < neg_log_r
+        )
+        ok = (
+            log_r.is_integer()
+            and -2 * digits <= log_r <= -digits
+            and abs(u) <= bound
+            and canonical_center
+            and (u * p**v - (x + y)) % p**neg_log_r == 0
+        )
+      if not ok:
+        failures.append((x, y, u, v, log_r))
+    self.assertEqual(failures, [])
+
+  def test_multiply_valuation_overflow_sets_nan_log_radius(self):
     # An int8 valuation lies in [-128, 127]. The sums below hit 127, 128,
     # -128, and -129; the two outside [-128, 127] set log_radius to NaN.
     ones = jnp.ones(4, dtype=jnp.int8)
@@ -622,36 +1083,126 @@ class DtypeLimitsTest(parameterized.TestCase):
         product.log_radius, [-jnp.inf, jnp.nan, -jnp.inf, jnp.nan]
     )
 
-    # (2**100)**2: the NaN survives later arithmetic and reaches ops.absolute.
+  def test_add_valuation_overflow_sets_nan_log_radius(self):
+    # 1 * 3**127 + 2 * 3**127 = 1 * 3**128 overflows int8's valuation maximum
+    # (127), whereas 1 * 3**127 + 1 * 3**127 = 2 * 3**127 stays at 127.
+    add_a = pml.array(
+        unit=jnp.asarray([1, 1], dtype=jnp.int8), valuation=[127, 127], p=3
+    )
+    add_b = pml.array(
+        unit=jnp.asarray([1, 2], dtype=jnp.int8), valuation=[127, 127], p=3
+    )
+
+    total = add_a + add_b
+
+    np.testing.assert_array_equal(total.unit[0], 2)
+    np.testing.assert_array_equal(total.valuation[0], 127)
+    np.testing.assert_array_equal(total.log_radius, [-jnp.inf, jnp.nan])
+
+  def test_nan_log_radius_propagates_through_ops(self):
+    # (2**100)**2 overflows int8's valuation; NaN log_radius propagates through
+    # subsequent arithmetic and ops.absolute.
     big = pml.array(unit=jnp.int8(1), valuation=100, p=2)
     square = big * big
-    for result in (
-        square,
-        big**2,
-        square * 3,
-        square**2,
-        square**0,
-    ):
-      self.assertTrue(jnp.isnan(result.log_radius))
-      self.assertTrue(jnp.isnan(ops.absolute(result)))
+    cases = (
+        ('mul', square),
+        ('pow_2_from_valid', big**2),
+        ('add_int', square + 3),
+        ('radd_int', 3 + square),
+        ('mul_int', square * 3),
+        ('pow_2', square**2),
+        ('pow_0', square**0),
+    )
+    for name, result in cases:
+      with self.subTest(op=name):
+        self.assertTrue(jnp.isnan(result.log_radius))
+        self.assertTrue(jnp.isnan(ops.absolute(result)))
 
   @parameterized.parameters(*INT_DTYPES)
   def test_disk_centered_at_zero_drops_center_cross_terms(self, dtype):
     # D(0, r) has unit = 0 and center norm |0|_3 = 0 even though valuation is
     # pinned to 0. Thus D(0, r) * D(d, s) has radius max(|d|_3 * r, r * s),
-    # and D(0, r)**m has radius r**m.
-    k = pml.pinfo(3, dtype).digits
+    # D(0, r) + D(d, s) has radius max(r, s), and D(0, r)**m has radius r**m.
+    k = _P3_DIGITS[dtype]
     zero_disk = pml.array(jnp.asarray(0, dtype=dtype), log_radius=-k, p=3)
     one_disk = pml.array(jnp.asarray(1, dtype=dtype), log_radius=-1, p=3)
 
-    for result, expected_log_radius in (
-        (zero_disk * one_disk, -k),
-        (zero_disk * zero_disk, -2 * k),
-        (zero_disk**2, -2 * k),
-        (zero_disk**3, -3 * k),
+    for name, result, expected_unit, expected_log_radius in (
+        ('mul_one_disk', zero_disk * one_disk, 0, -k),
+        ('mul_self', zero_disk * zero_disk, 0, -2 * k),
+        ('add_self', zero_disk + zero_disk, 0, -k),
+        ('add_one_disk', zero_disk + one_disk, 1, -1.0),
+        ('pow_2', zero_disk**2, 0, -2 * k),
+        ('pow_3', zero_disk**3, 0, -3 * k),
     ):
-      self.assertEqual(result.unit, 0)
-      self.assertEqual(result.log_radius, expected_log_radius)
+      with self.subTest(op=name):
+        np.testing.assert_array_equal(result.unit, expected_unit)
+        np.testing.assert_array_equal(result.log_radius, expected_log_radius)
+
+  @parameterized.parameters(*INT_DTYPES)
+  def test_zero_residue_is_not_exact_zero(self, dtype):
+    k = _P3_DIGITS[dtype]
+    bound = 3**k - 1
+
+    with self.subTest('exact_cancellation'):
+      exact_zero = pml.array(jnp.asarray(5, dtype=dtype), p=3) + pml.array(
+          jnp.asarray(-5, dtype=dtype), p=3
+      )
+      np.testing.assert_array_equal(exact_zero.unit, 0)
+      np.testing.assert_array_equal(exact_zero.valuation, 0)
+      self.assertTrue(ops.ispadic(exact_zero))
+      np.testing.assert_array_equal(ops.absolute(exact_zero), 0.0)
+
+    with self.subTest('overflow_to_zero_residue'):
+      # (3**K - 1) + 1 = 3**K exceeds B = 3**K - 1 and reduces to residue 0
+      # modulo 3**K: the disk D(0, 3**-K), whose seminorm is 3**-K.
+      mod_zero = pml.array(jnp.asarray(bound, dtype=dtype), p=3) + pml.array(
+          jnp.asarray(1, dtype=dtype), p=3
+      )
+      np.testing.assert_array_equal(mod_zero.unit, 0)
+      np.testing.assert_array_equal(mod_zero.valuation, 0)
+      np.testing.assert_array_equal(mod_zero.log_radius, -k)
+      self.assertFalse(ops.ispadic(mod_zero))
+
+    with self.subTest('widened_self_subtraction'):
+      reduced = pml.array(jnp.asarray(bound + 2, dtype=dtype), p=3)
+      diff = reduced - reduced
+      np.testing.assert_array_equal(diff.unit, 0)
+      np.testing.assert_array_equal(diff.valuation, 0)
+      np.testing.assert_array_equal(diff.log_radius, -k)
+      self.assertFalse(ops.ispadic(diff))
+
+  def test_large_literal_polynomial(self):
+    # Each hidden entry fits in int32; the output polynomial overflows int32
+    # and reduces modulo 3**19 (K = 19 for int32 at p = 3).
+    hidden_value = 4 * 6560**2
+    polynomial = 2 * 6560 * hidden_value**2
+    w1 = pml.array(jnp.full((2, 4), 6560, dtype=jnp.int32), p=3)
+    w2 = pml.array(jnp.full((2,), 6560, dtype=jnp.int32), p=3)
+    x = pml.array(jnp.full((4,), 6560, dtype=jnp.int32), p=3)
+
+    products = w1 * x
+    cols = [jax.tree.map(lambda a, j=j: a[:, j], products) for j in range(4)]
+    hidden = cols[0] + cols[1] + cols[2] + cols[3]
+    terms = w2 * (hidden**2)
+    rows = [jax.tree.map(lambda a, i=i: a[i], terms) for i in range(2)]
+    out = rows[0] + rows[1]
+
+    with self.subTest('reduces_mod_p_to_k'):
+      np.testing.assert_array_equal(hidden.unit, [hidden_value, hidden_value])
+      np.testing.assert_array_equal(hidden.valuation, [0, 0])
+      np.testing.assert_array_equal(hidden.log_radius, [-jnp.inf, -jnp.inf])
+
+      self.assertEqual(out.dtype, jnp.int32)
+      np.testing.assert_array_equal(out.unit, polynomial % 3**19)
+      np.testing.assert_array_equal(out.valuation, 0)
+      np.testing.assert_array_equal(out.log_radius, -19.0)
+
+    with self.subTest('wider_disk_keeps_low_digits'):
+      out_at_r = out + pml.array(jnp.int32(0), log_radius=-8.0, p=3)
+      np.testing.assert_array_equal(out_at_r.unit, polynomial % 3**19)
+      np.testing.assert_array_equal(out_at_r.valuation, 0)
+      np.testing.assert_array_equal(out_at_r.log_radius, -8.0)
 
 
 class OneSidedMaxTest(absltest.TestCase):
@@ -665,6 +1216,47 @@ class OneSidedMaxTest(absltest.TestCase):
         (jnp.asarray(tangents, jnp.float32),),
     )
     return tangent
+
+  def test_add_one_sided_tangent_at_equal_radii(self):
+    # D(0, r_1) + D(0, r_2) has radius max(r_1, r_2). At equal radii r_1 = r_2
+    # = 1 (log_r = [0, 0]), raising the first log-radius grows the sum at rate
+    # 1 while lowering it alone leaves the sum unchanged.
+    def sum_log_radius(log_r):
+      a = pml.array(0, log_radius=log_r[0], p=3)
+      b = pml.array(0, log_radius=log_r[1], p=3)
+      return ops.add(a, b).log_radius
+
+    np.testing.assert_array_equal(
+        self._radius_tangent(sum_log_radius, [0, 0], [1, 0]), 1.0
+    )
+    np.testing.assert_array_equal(
+        self._radius_tangent(sum_log_radius, [0, 0], [-1, 0]), 0.0
+    )
+    np.testing.assert_array_equal(
+        self._radius_tangent(sum_log_radius, [0, 0], [-1, -1]), -1.0
+    )
+    np.testing.assert_array_equal(
+        self._radius_tangent(sum_log_radius, [0, -1], [-1, 0]), -1.0
+    )
+
+    # In int8 at p = 3 (K = 4, bound = 80), 50 + 50 = 100 reduces modulo 81
+    # with constant reduction log_radius -4.0. At log_r = [-4.0, -4.0], both
+    # operand log radii and the reduction log_radius tie at -4.0.
+    def reduced_sum_log_radius(log_r):
+      a = pml.array(jnp.int8(50), log_radius=log_r[0], p=3)
+      b = pml.array(jnp.int8(50), log_radius=log_r[1], p=3)
+      return ops.add(a, b).log_radius
+
+    np.testing.assert_array_equal(
+        self._radius_tangent(reduced_sum_log_radius, [-4.0, -4.0], [1.0, 0.0]),
+        1.0,
+    )
+    np.testing.assert_array_equal(
+        self._radius_tangent(
+            reduced_sum_log_radius, [-4.0, -4.0], [-1.0, -2.0]
+        ),
+        0.0,
+    )
 
   def test_array_unit_reduction_tie(self):
     # In int8 at p = 3, K = 4 and bound = 80, so unit = 82 reduces modulo 81
@@ -756,6 +1348,24 @@ class OneSidedMaxTest(absltest.TestCase):
             math.log(3.0),
         ),
         (
+            'add',
+            lambda r: ops.add(
+                pml.array(1, log_radius=r, p=3),
+                pml.array(1, log_radius=-1.0, p=3),
+            ).log_radius,
+            jnp.float32(-1.0),
+            1.0,
+        ),
+        (
+            'subtract',
+            lambda r: ops.subtract(
+                pml.array(1, log_radius=r, p=3),
+                pml.array(1, log_radius=-1.0, p=3),
+            ).log_radius,
+            jnp.float32(-1.0),
+            1.0,
+        ),
+        (
             'multiply',
             lambda r: ops.multiply(
                 pml.array(1, log_radius=r, p=3), pml.array(1, log_radius=r, p=3)
@@ -823,12 +1433,20 @@ class OneSidedMaxTest(absltest.TestCase):
   def test_whole_line_disk_jvp(self):
     # jax.debug_nans(True) raises if any intermediate op produces NaN (such as
     # -inf + inf in log_r1 + log_r2), even when jnp.where later discards it.
-    # 9 * D(0, +inf) gives (+inf, 1.0), and 0 * D(0, +inf) gives (-inf, 0.0).
+    # 9 * D(0, +inf) and D(0, +inf) + 1 give (+inf, 1.0), and 0 * D(0, +inf)
+    # gives (-inf, 0.0).
     with jax.debug_nans(True):
       for fn, expected_primal, expected_tangent in (
           (
               lambda log_r: ops.multiply(
                   pml.array(9, p=3), pml.array(0, log_radius=log_r, p=3)
+              ).log_radius,
+              jnp.inf,
+              1.0,
+          ),
+          (
+              lambda log_r: ops.add(
+                  pml.array(0, log_radius=log_r, p=3), pml.array(1, p=3)
               ).log_radius,
               jnp.inf,
               1.0,

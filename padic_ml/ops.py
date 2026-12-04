@@ -12,8 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Functional arithmetic operations for PArray (Berkovich disk algebra)."""
+"""Functional arithmetic operations for PArray (Berkovich disk algebra).
 
+Operations are branch-free with respect to operand values so that they compose
+with `jax.jit`, `jax.vmap`, and other JAX transformations.
+"""
+
+from collections.abc import Sequence
 import math
 
 import jax
@@ -56,30 +61,138 @@ def ispadic(x: jt.Shaped[PArray, '*N']) -> jt.Bool[jax.Array, '*N']:
   return jnp.isneginf(x.log_radius)
 
 
+def _coerce_parrays(
+    operands: Sequence[jt.Shaped[PArray, '...'] | IntOperand['...']],
+    op_name: str,
+) -> tuple[int, tuple[PArray, ...]]:
+  """Converts PArray and integer operands to a common prime base and dtype."""
+  first = next((x for x in operands if isinstance(x, PArray)), None)
+  if first is None:
+    raise ValueError(f'At least one operand to {op_name} must be a PArray.')
+
+  # Python ints are weakly typed in JAX and adopt the array operands' dtype.
+  typed_operands = [
+      x.dtype if isinstance(x, PArray) else x
+      for x in operands
+      if not isinstance(x, int)
+  ]
+  target_dtype = jnp.result_type(*typed_operands)
+
+  parrays = []
+  for x in operands:
+    if isinstance(x, bool):
+      raise TypeError(
+          f'Operands to {op_name} must be PArrays or signed integers, got bool.'
+      )
+    if isinstance(x, int):
+      x = jnp.asarray(x, dtype=target_dtype)
+    elif (
+        isinstance(x, jax.Array)
+        and jnp.issubdtype(x.dtype, jnp.signedinteger)
+        and jnp.iinfo(x.dtype).bits < jnp.iinfo(target_dtype).bits
+    ):
+      # Decomposing a narrower array at its own width would reduce its centers
+      # modulo a smaller p**K, or find no base-p digit at all; widening first
+      # keeps them exact.
+      x = x.astype(target_dtype)
+    elif (
+        isinstance(x, jax.Array)
+        and x.weak_type
+        and jnp.issubdtype(x.dtype, jnp.signedinteger)
+        and jnp.iinfo(x.dtype).bits > jnp.iinfo(target_dtype).bits
+    ):
+      # A weakly typed integer tracer wider than target_dtype (e.g. a Python
+      # int passed to jax.jit) is decomposed at its own width, then reduced
+      # modulo p**K with a widened radius.
+      u, v = _numerics.decompose_int(x, first.p)
+      info = _array.pinfo(first.p, target_dtype)
+      float_dtype = first.log_radius.dtype
+      beyond = (u > info.bound) | (u < -info.bound)
+      log_radius = jnp.where(
+          beyond,
+          jnp.asarray(
+              -(v.astype(float_dtype) + info.digits), dtype=float_dtype
+          ),
+          jnp.asarray(-jnp.inf, dtype=float_dtype),
+      )
+      u = jnp.where(
+          beyond, _numerics.mod_reduce(u, first.p, info.bound), u
+      ).astype(target_dtype)
+      parrays.append(
+          PArray(
+              unit=u,
+              valuation=v.astype(target_dtype),
+              log_radius=log_radius,
+              p=first.p,
+          )
+      )
+      continue
+    x = _array.asarray(x, p=first.p)
+    if x.dtype != target_dtype:
+      # Inline widening until PArray.astype is added.
+      x = PArray(
+          unit=x.unit.astype(target_dtype),
+          valuation=x.valuation.astype(target_dtype),
+          log_radius=x.log_radius,
+          p=x.p,
+      )
+    parrays.append(x)
+  return first.p, tuple(parrays)
+
+
 @typed
 def add(
-    a: jt.Shaped[PArray, '*#N'],
+    a: jt.Shaped[PArray, '*#N'] | IntOperand['*#N'],
     b: jt.Shaped[PArray, '*#N'] | IntOperand['*#N'],
 ) -> jt.Shaped[PArray, '*N']:
-  """Translates the center of a Berkovich disk."""
+  """Adds two Berkovich disks on the affine line over Q_p.
 
-  if isinstance(b, PArray):
-    if a.p != b.p:
-      raise ValueError(
-          f'Addition between PArrays with different primes {a.p} and {b.p} is'
-          ' not supported.'
-      )
-    if ispadic(b):
-      return add(a, b.center)
-    elif ispadic(a):
-      return add(b, a.center)
-    else:
-      raise NotImplementedError(
-          'Addition between two PArrays with positive radii is not supported'
-          ' outside computation graphs.'
-      )
+  Computes D(c_1, r_1) + D(c_2, r_2) = D(c_1 + c_2, max(r_1, r_2)). This is
+  exact for independent operands and an over-approximation when operands share
+  variables: for x = D(c, r) with r > 0, `subtract(x, x)` returns D(0, r).
 
-  return _array.array(a.center + b, log_radius=a.log_radius, p=a.p)
+  Operands are rescaled to the smaller valuation v before adding. If the
+  resulting unit leaves [-B, B] (see `pinfo`), it is reduced modulo p**K and
+  `log_radius` widens to at least -(v + K); if the result's valuation exceeds
+  the integer dtype's maximum, `log_radius` is NaN. At least one operand must
+  be a `PArray`; a Python int operand takes the other operand's dtype, and a
+  narrower signed integer array operand is widened to it.
+
+  Raises:
+    OverflowError: If an eager Python int operand does not fit in the target
+      dtype (under `jax.jit`, a weakly typed integer tracer wider than the
+      target dtype is reduced modulo p**K and widens `log_radius`).
+    ValueError: If neither operand is a `PArray` or if prime bases differ.
+  """
+  p, (a, b) = _coerce_parrays((a, b), 'add')
+  dtype = a.dtype
+  float_dtype = a.log_radius.dtype
+  u1, u2, v1, v2 = a.unit, b.unit, a.valuation, b.valuation
+  info = _array.pinfo(p, dtype)
+
+  combined, reduced, v_common = _numerics.add_scaled_units(u1, v1, u2, v2, p)
+  unit, v_offset = _numerics.decompose_int(combined, p)
+  # v_offset >= 0 (and v_offset == 0 when unit == 0), so v_common + v_offset
+  # can only overflow above iinfo.max.
+  valuation_overflow = v_common > jnp.iinfo(dtype).max - v_offset
+  # Canonical PArray pins valuation to 0 when the center is 0.
+  valuation = jnp.where(unit == 0, 0, v_common + v_offset)
+
+  # Reducing modulo p**K at v_common shifts the center by a multiple of
+  # p**(v_common + K), requiring radius at least p**-(v_common + K).
+  reduction_log_radius = jnp.where(
+      reduced, -(v_common.astype(float_dtype) + info.digits), -jnp.inf
+  )
+  log_radius = _numerics.one_sided_max(
+      a.log_radius, b.log_radius, reduction_log_radius
+  )
+  log_radius = _numerics.mask_nan(valuation_overflow, log_radius)
+  return PArray(
+      unit=unit,
+      valuation=valuation,
+      log_radius=log_radius,
+      p=p,
+  )
 
 
 def _product_log_radius_terms(
@@ -123,7 +236,7 @@ def _product_log_radius_terms(
 
 @typed
 def multiply(
-    a: jt.Shaped[PArray, '*#N'],
+    a: jt.Shaped[PArray, '*#N'] | IntOperand['*#N'],
     b: jt.Shaped[PArray, '*#N'] | IntOperand['*#N'],
 ) -> jt.Shaped[PArray, '*N']:
   """Multiplies two Berkovich disks on the affine line over Q_p.
@@ -134,24 +247,24 @@ def multiply(
   single `one_sided_max` pass so the disk still contains the exact product. If a
   nonzero product's valuation leaves the integer dtype, `log_radius` is NaN.
 
-  A Python int `b` takes the dtype of `a`, as a weakly typed scalar does in JAX.
+  At least one operand must be a `PArray`. A Python int operand takes the dtype
+  of the other operand, as a weakly typed scalar does in JAX, and a narrower
+  signed integer array operand is widened to it.
 
   Raises:
-    OverflowError: If a Python int `b` does not fit in the dtype of `a`.
-    ValueError: If `a` and `b` have different prime bases.
+    OverflowError: If an eager Python int operand does not fit in the target
+      dtype (under `jax.jit`, a weakly typed integer tracer wider than the
+      target dtype is reduced modulo p**K and widens `log_radius`).
+    ValueError: If neither operand is a `PArray` or if prime bases differ.
   """
-  if isinstance(b, int):
-    b = jnp.asarray(b, dtype=a.dtype)
-  b = _array.asarray(b, p=a.p)
-  dtype = jnp.result_type(a.unit, b.unit)
+  p, (a, b) = _coerce_parrays((a, b), 'multiply')
+  dtype = a.dtype
   float_dtype = a.log_radius.dtype
-  u1, u2, v1, v2 = (
-      x.astype(dtype) for x in (a.unit, b.unit, a.valuation, b.valuation)
-  )
-  info = _array.pinfo(a.p, dtype)
+  u1, u2, v1, v2 = a.unit, b.unit, a.valuation, b.valuation
+  info = _array.pinfo(p, dtype)
   iinfo = jnp.iinfo(dtype)
 
-  unit, reduced = _numerics.multiply_units(u1, u2, a.p)
+  unit, reduced = _numerics.multiply_units(u1, u2, p)
   zero_product = (u1 == 0) | (u2 == 0)
   valuation_overflow = ~zero_product & (
       ((v1 > 0) & (v2 > iinfo.max - v1)) | ((v1 < 0) & (v2 < iinfo.min - v1))
@@ -171,14 +284,16 @@ def multiply(
       unit=unit,
       valuation=valuation,
       log_radius=log_radius,
-      p=a.p,
+      p=p,
   )
 
 
 @typed
 def negative(a: jt.Shaped[PArray, '*N']) -> jt.Shaped[PArray, '*N']:
-  """Negation on Berkovich disk."""
-  return multiply(a, -1)
+  """Negates the center of each disk; radii are unchanged."""
+  return PArray(
+      unit=-a.unit, valuation=a.valuation, log_radius=a.log_radius, p=a.p
+  )
 
 
 @typed
@@ -243,11 +358,22 @@ def power(a: jt.Shaped[PArray, '*N'], exponent: int) -> jt.Shaped[PArray, '*N']:
 
 @typed
 def subtract(
-    a: jt.Shaped[PArray, '*#N'],
+    a: jt.Shaped[PArray, '*#N'] | IntOperand['*#N'],
     b: jt.Shaped[PArray, '*#N'] | IntOperand['*#N'],
 ) -> jt.Shaped[PArray, '*N']:
-  """Subtraction on Berkovich disk."""
-  return add(a, -b)
+  """Ultrametric subtraction on the Berkovich line: `add(a, negative(b))`.
+
+  Raises:
+    OverflowError: If an eager Python int operand does not fit in the target
+      dtype (under `jax.jit`, a weakly typed integer tracer wider than the
+      target dtype is reduced modulo p**K and widens `log_radius`).
+    ValueError: If neither operand is a `PArray` or if prime bases differ.
+  """
+  # Convert before negating: the most negative value has no positive
+  # counterpart in its dtype (in int8, -(-128) is -128), whereas a PArray unit
+  # lies in [-B, B] and negates exactly.
+  _, (a, b) = _coerce_parrays((a, b), 'subtract')
+  return add(a, negative(b))
 
 
 # ---------------------------------------------------------------------------
