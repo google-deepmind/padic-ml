@@ -39,6 +39,9 @@ Modules:
   top-level `padic_ml`. Each `<module>_test.py` imports `from padic_ml import
   <module>` for the module under test and `import padic_ml as pml` for public
   helpers, without module-level function aliases (`array = pml.array`).
+- Introduce internal helpers in the CL that first calls them, with public
+  names in an internal module (`_numerics`, `_movement`, etc.) rather than
+  private names imported across modules with `protected-access` disables.
 
 Type Checking:
 

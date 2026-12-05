@@ -15,11 +15,13 @@
 """padic_ml: continuous p-adic optimization on Berkovich spaces."""
 
 from padic_ml import _array
+from padic_ml import _movement
 from padic_ml import losses
 from padic_ml import ops
 
 __version__ = '0.0.1'
 
+Domain = _movement.Domain
 PArray = _array.PArray
 PInfo = _array.PInfo
 array = _array.array
@@ -27,6 +29,7 @@ asarray = _array.asarray
 pinfo = _array.pinfo
 
 __all__ = [
+    'Domain',
     'PArray',
     'PInfo',
     'array',
