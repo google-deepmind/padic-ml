@@ -3,49 +3,229 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Continuous Optimization for p-adic Models</title>
-  <meta name="description" content="Continuous Optimization for p-adic Models (NeurIPS 2026): paper and JAX library." />
-  <style>
-    body {
-      margin: 0;
-      min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      background: #ffffff;
-      color: #1f1f1f;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      text-align: center;
-    }
-    main { padding: 48px 24px; max-width: 760px; }
-    h1 { font-size: clamp(1.9rem, 4.5vw, 2.7rem); font-weight: 500; line-height: 1.2; margin: 0 0 16px; text-wrap: balance; }
-    .nowrap { white-space: nowrap; }
-    .authors { font-size: 17px; color: #3c4043; margin: 0 0 6px; }
-    .venue { font-size: 15px; color: #5f6368; margin: 0 0 32px; }
-    .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; }
-    a.btn {
-      display: inline-block;
-      padding: 12px 22px;
-      border-radius: 999px;
-      border: 1px solid #1a73e8;
-      background: #1a73e8;
-      color: #ffffff;
-      font-size: 16px;
-      font-weight: 500;
-      text-decoration: none;
-    }
-    a.btn:hover { background: #1557b0; border-color: #1557b0; }
-  </style>
+  <title>Continuous Optimization for p-adic Models — NeurIPS 2026</title>
+  <meta
+    name="description"
+    content="Native continuous gradient descent, Momentum, and Adam for p-adic machine learning models via the Berkovich affine line (NeurIPS 2026), with the padic-ml JAX library."
+  />
+  <link rel="canonical" href="https://google-deepmind.github.io/padic-ml/" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Continuous Optimization for p-adic Models" />
+  <meta
+    property="og:description"
+    content="Native continuous gradient descent, Momentum, and Adam for p-adic models on the Berkovich affine line. NeurIPS 2026 · Google DeepMind."
+  />
+  <meta property="og:url" content="https://google-deepmind.github.io/padic-ml/" />
+  <meta
+    property="og:image"
+    content="https://google-deepmind.github.io/padic-ml/media/explainer-poster.jpg"
+  />
+  <meta property="og:image:width" content="1920" />
+  <meta property="og:image:height" content="1080" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Continuous Optimization for p-adic Models" />
+  <meta
+    name="twitter:description"
+    content="Native continuous gradient descent for p-adic models on the Berkovich tree (NeurIPS 2026) and the padic-ml JAX library."
+  />
+  <meta
+    name="twitter:image"
+    content="https://google-deepmind.github.io/padic-ml/media/explainer-poster.jpg"
+  />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <main>
-    <h1><span class="nowrap">Continuous Optimization</span> <span class="nowrap">for <em>p</em>&#8209;adic Models</span></h1>
-    <p class="authors">Julian Salazar, Dimitri Kanevsky, Matt Harvey, Pascal Getreuer, Lucas Dixon</p>
-    <p class="venue">Google DeepMind &middot; NeurIPS 2026</p>
-    <nav class="actions">
-      <a class="btn" href="https://arxiv.org/abs/2609.25501">Our Paper (arXiv)</a>
-      <a class="btn" href="https://github.com/google-deepmind/padic-ml">Our JAX Library (GitHub)</a>
-    </nav>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+
+  <header class="hero">
+    <div class="wrap">
+      <h1>
+        <span class="nowrap">Continuous Optimization</span>
+        <span class="nowrap">for <em class="math-var">p</em>&#8209;adic Models</span>
+      </h1>
+
+      <ul class="authors" aria-label="Authors">
+        <li>Julian Salazar</li>
+        <li>Dimitri Kanevsky</li>
+        <li>Matt Harvey</li>
+        <li>Pascal Getreuer</li>
+        <li>Lucas Dixon</li>
+      </ul>
+
+      <p class="venue">
+        <span class="nowrap">Google DeepMind</span>
+        <span class="venue-sep venue-sep-break" aria-hidden="true">&middot;</span>
+        <span class="nowrap">NeurIPS 2026</span>
+        <span class="venue-sep venue-sep-break" aria-hidden="true">&middot;</span>
+        <span class="nowrap">
+          <a id="link-neurips" class="venue-link" href="https://neurips.cc/virtual/2026/poster/149111">Poster: Tue Dec. 8, 10:00&ndash;13:00</a>
+        </span>
+      </p>
+
+      <nav class="actions" aria-label="Project links">
+        <a id="link-arxiv" class="btn" href="https://arxiv.org/abs/2609.25501">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z" />
+          </svg>
+          Paper
+        </a>
+
+        <a id="link-github" class="btn" href="https://github.com/google-deepmind/padic-ml">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49 0-.24-.01-.88-.01-1.72-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.62.07-.62 1 .07 1.53 1.05 1.53 1.05.9 1.57 2.35 1.12 2.92.86.09-.66.35-1.12.63-1.38-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.03 1.03-2.75-.1-.26-.45-1.3.1-2.71 0 0 .84-.27 2.75 1.05A9.38 9.38 0 0 1 12 6.84c.85 0 1.7.12 2.5.35 1.91-1.32 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.63 1.03 2.75 0 3.94-2.34 4.81-4.57 5.06.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.6.69.49A10.24 10.24 0 0 0 22 12.23C22 6.58 17.52 2 12 2z" />
+          </svg>
+          padic&#8209;ml Library
+        </a>
+
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <section class="video-section" aria-label="Explainer animation">
+      <div class="wrap">
+        <figure class="video-figure">
+          <div class="video-stage">
+            <video
+              id="explainer-video"
+              controls
+              playsinline
+              preload="metadata"
+              poster="media/explainer-poster.jpg"
+              width="1920"
+              height="1080"
+            >
+              <source src="media/explainer.mp4" type="video/mp4" />
+              Your browser does not support HTML5 video.
+              <a href="media/explainer.mp4">Download the explainer animation (MP4, 6.2 MB)</a>.
+            </video>
+            <button
+              id="play-explainer-btn"
+              class="play-overlay"
+              type="button"
+              aria-label="Play two-minute silent explainer animation"
+            >
+              <span class="play-pill">
+                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <polygon points="6,4 20,12 6,20" />
+                </svg>
+                <span class="play-text-full">Watch explainer &middot;&nbsp;</span>2:10
+              </span>
+            </button>
+          </div>
+          <figcaption class="video-caption">
+            <p>
+              From hierarchical base&#8209;<em class="math-var">p</em> encodings and flat losses on
+              &#x211A;<sub><em class="math-var">p</em></sub> to continuous gradient descent,
+              Momentum, and Adam on the Berkovich tree &Gamma;<sub><em class="math-var">p</em></sub>.
+            </p>
+            <span class="video-meta">
+              <span>Silent &middot; 1080p60</span>
+              <a href="media/explainer.mp4" download="padic_ml_explainer_1080p60.mp4">Download MP4 (6.2&nbsp;MB)</a>
+            </span>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="citation-section" id="citation" aria-label="BibTeX citation">
+      <div class="wrap measure">
+        <div class="code-frame">
+          <div class="code-header">
+            <span class="code-label">BibTeX</span>
+            <button
+              id="copy-bibtex-btn"
+              class="copy-btn"
+              type="button"
+              data-copy-target="bibtex-code"
+              aria-label="Copy BibTeX citation"
+            >
+              Copy
+            </button>
+          </div>
+          <pre class="code-block"><code id="bibtex-code">@inproceedings{salazar2026padic,
+  title         = {Continuous Optimization for {$p$}-adic Models},
+  author        = {Salazar, Julian and Kanevsky, Dimitri and Harvey, Matt
+                   and Getreuer, Pascal and Dixon, Lucas},
+  booktitle     = {Advances in Neural Information Processing Systems (NeurIPS)},
+  year          = {2026},
+  eprint        = {2609.25501},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.LG},
+  url           = {https://openreview.net/forum?id=smz6odwrZ6}
+}</code></pre>
+        </div>
+      </div>
+    </section>
   </main>
+
+  <script>
+    (function () {
+      var video = document.getElementById('explainer-video');
+      var playBtn = document.getElementById('play-explainer-btn');
+      if (video && playBtn) {
+        video.removeAttribute('controls');
+        var revealControls = function () {
+          video.setAttribute('controls', '');
+          playBtn.classList.add('is-hidden');
+          playBtn.setAttribute('tabindex', '-1');
+        };
+        playBtn.addEventListener('click', function () {
+          revealControls();
+          var playPromise = video.play();
+          if (playPromise && typeof playPromise.catch === 'function') {
+            playPromise.catch(function () {
+              video.setAttribute('controls', '');
+            });
+          }
+          video.focus();
+        });
+        video.addEventListener('play', revealControls);
+        video.addEventListener('seeking', revealControls);
+      }
+
+      var copyBtn = document.getElementById('copy-bibtex-btn');
+      var bibEl = document.getElementById('bibtex-code');
+      if (copyBtn && bibEl) {
+        copyBtn.addEventListener('click', function () {
+          var text = bibEl.textContent || '';
+          var markCopied = function () {
+            copyBtn.textContent = 'Copied';
+            copyBtn.classList.add('is-copied');
+            window.clearTimeout(copyBtn._t);
+            copyBtn._t = window.setTimeout(function () {
+              copyBtn.textContent = 'Copy';
+              copyBtn.classList.remove('is-copied');
+            }, 1800);
+          };
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(markCopied, function () {});
+          } else {
+            var ta = document.createElement('textarea');
+            ta.value = text;
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            try {
+              document.execCommand('copy');
+              markCopied();
+            } finally {
+              document.body.removeChild(ta);
+            }
+          }
+        });
+      }
+    })();
+  </script>
 </body>
 </html>
