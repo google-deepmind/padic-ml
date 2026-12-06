@@ -246,7 +246,111 @@ class OpsTest(absltest.TestCase):
     self.assertEqual(exp, '...0112')
 
 
-class DecomposeTest(absltest.TestCase):
+_INTERIOR_VALUES = (-81, -27, -8, -1, 0, 1, 8, 27, 81)
+
+# Offline-computed (unit, valuation) pairs for _INTERIOR_VALUES per prime.
+_EXPECTED_INTERIOR_DECOMPOSITIONS = {
+    2: (
+        (-81, -27, -1, -1, 0, 1, 1, 27, 81),
+        (0, 0, 3, 0, 0, 0, 3, 0, 0),
+    ),
+    3: (
+        (-1, -1, -8, -1, 0, 1, 8, 1, 1),
+        (4, 3, 0, 0, 0, 0, 0, 3, 4),
+    ),
+    5: (_INTERIOR_VALUES, (0,) * 9),
+    7: (_INTERIOR_VALUES, (0,) * 9),
+}
+
+# Offline-computed (unit, valuation) pairs for
+# (info.min, info.min + 1, info.min + 2, info.min // 2, info.max - 1, info.max)
+# keyed by (bitwidth, p).
+_EXPECTED_ENDPOINT_DECOMPOSITIONS = {
+    (32, 2): (
+        (-1, -2147483647, -1073741823, -1, 1073741823, 2147483647),
+        (31, 0, 1, 30, 1, 0),
+    ),
+    (32, 3): (
+        (
+            -2147483648,
+            -2147483647,
+            -238609294,
+            -1073741824,
+            238609294,
+            2147483647,
+        ),
+        (0, 0, 2, 0, 2, 0),
+    ),
+    (32, 5): (
+        (
+            -2147483648,
+            -2147483647,
+            -2147483646,
+            -1073741824,
+            2147483646,
+            2147483647,
+        ),
+        (0, 0, 0, 0, 0, 0),
+    ),
+    (32, 7): (
+        (
+            -2147483648,
+            -2147483647,
+            -306783378,
+            -1073741824,
+            306783378,
+            2147483647,
+        ),
+        (0, 0, 1, 0, 1, 0),
+    ),
+    (64, 2): (
+        (
+            -1,
+            -9223372036854775807,
+            -4611686018427387903,
+            -1,
+            4611686018427387903,
+            9223372036854775807,
+        ),
+        (63, 0, 1, 62, 1, 0),
+    ),
+    (64, 3): (
+        (
+            -9223372036854775808,
+            -9223372036854775807,
+            -3074457345618258602,
+            -4611686018427387904,
+            3074457345618258602,
+            9223372036854775807,
+        ),
+        (0, 0, 1, 0, 1, 0),
+    ),
+    (64, 5): (
+        (
+            -9223372036854775808,
+            -9223372036854775807,
+            -9223372036854775806,
+            -4611686018427387904,
+            9223372036854775806,
+            9223372036854775807,
+        ),
+        (0, 0, 0, 0, 0, 0),
+    ),
+    (64, 7): (
+        (
+            -9223372036854775808,
+            -188232082384791343,
+            -9223372036854775806,
+            -4611686018427387904,
+            9223372036854775806,
+            188232082384791343,
+        ),
+        (0, 2, 0, 0, 0, 2),
+    ),
+}
+
+
+class DecomposeTest(parameterized.TestCase):
   """Tests for decompose edge cases and fori_loop bound assumptions."""
 
   def test_max_representable_power_int32(self):
@@ -281,12 +385,112 @@ class DecomposeTest(absltest.TestCase):
 
   def test_max_valuation_values(self):
     """Verifies _max_valuation returns correct bounds for known cases."""
-    # 2^62 fits in int64 (max 2^63-1); 2^63 does not.
-    self.assertEqual(ops._max_valuation(2, jnp.dtype(jnp.int64)), 62)
-    # 2^30 fits in int32 (max 2^31-1); 2^31 does not.
-    self.assertEqual(ops._max_valuation(2, jnp.dtype(jnp.int32)), 30)
+    # -2^63 is representable in int64, requiring 63 divisions by 2.
+    self.assertEqual(ops._max_valuation(2, jnp.dtype(jnp.int64)), 63)
+    # -2^31 is representable in int32, requiring 31 divisions by 2.
+    self.assertEqual(ops._max_valuation(2, jnp.dtype(jnp.int32)), 31)
     # 3^39 fits in int64; 3^40 does not.
     self.assertEqual(ops._max_valuation(3, jnp.dtype(jnp.int64)), 39)
+
+  @parameterized.product(
+      x64=(False, True), p=(2, 3, 5, 7), compiled=(False, True)
+  )
+  def test_signed_endpoints_and_neighbours(self, x64, p, compiled):
+    with jax.enable_x64(x64):
+      dtype = jnp.asarray(0).dtype
+      info = np.iinfo(dtype)
+      values = np.array(
+          [
+              info.min,
+              info.min + 1,
+              info.min + 2,
+              info.min // 2,
+              *_INTERIOR_VALUES,
+              info.max - 1,
+              info.max,
+          ],
+          dtype=dtype,
+      )
+      end_u, end_v = _EXPECTED_ENDPOINT_DECOMPOSITIONS[(info.bits, p)]
+      int_u, int_v = _EXPECTED_INTERIOR_DECOMPOSITIONS[p]
+      expected_u = [*end_u[:4], *int_u, *end_u[4:]]
+      expected_v = [*end_v[:4], *int_v, *end_v[4:]]
+      function = lambda x: ops.decompose(x, p)
+      if compiled:
+        function = jax.jit(function)
+      unit, valuation = function(jnp.asarray(values))
+      np.testing.assert_array_equal(unit, expected_u)
+      np.testing.assert_array_equal(valuation, expected_v)
+      self.assertEqual(unit.dtype, dtype)
+      self.assertEqual(valuation.dtype, dtype)
+      for x, u, v in zip(values, np.asarray(unit), np.asarray(valuation)):
+        self.assertEqual(int(u) * p ** int(v), int(x))
+        self.assertTrue(int(u) == 0 or int(u) % p != 0)
+
+  @parameterized.product(x64=(False, True), p=(2, 3, 5))
+  def test_public_constructor_and_absolute_value(self, x64, p):
+    with jax.enable_x64(x64):
+      dtype = jnp.asarray(0).dtype
+      info = np.iinfo(dtype)
+      value = jnp.asarray(info.min, dtype=dtype)
+      expected_u, expected_v = (-1, info.bits - 1) if p == 2 else (info.min, 0)
+      for constructor in (
+          lambda x: pml.array(x, log_radius=-2.0, p=p),
+          jax.jit(lambda x: pml.array(x, log_radius=-2.0, p=p)),
+      ):
+        result = constructor(value)
+        self.assertEqual(int(result.unit), expected_u)
+        self.assertEqual(int(result.valuation), expected_v)
+        self.assertEqual(int(result.center), int(value))
+        np.testing.assert_allclose(result.abs(), float(p) ** -expected_v)
+        self.assertEqual(float(result.log_radius), -2.0)
+
+  @parameterized.product(x64=(False, True), p=(2, 3))
+  def test_batched_and_empty_inputs(self, x64, p):
+    with jax.enable_x64(x64):
+      dtype = jnp.asarray(0).dtype
+      low = jnp.iinfo(dtype).min
+      values = jnp.array([[low, 0, 1], [low + 1, -(p**3), p**3]], dtype=dtype)
+      direct = ops.decompose(values, p)
+      batched = jax.jit(jax.vmap(lambda x: ops.decompose(x, p)))(values)
+      for actual, expected in zip(batched, direct):
+        np.testing.assert_array_equal(actual, expected)
+        self.assertEqual(actual.shape, values.shape)
+      for shape in ((0,), (2, 0)):
+        result = jax.jit(lambda x: ops.decompose(x, p))(
+            jnp.empty(shape, dtype=dtype)
+        )
+        for component in result:
+          self.assertEqual(component.shape, shape)
+          self.assertEqual(component.dtype, values.dtype)
+
+  @parameterized.parameters(2, 3, 5, 7)
+  def test_every_int8_value_matches_exact_reference(self, p):
+    # A deliberately explicit narrow input tests its complete finite domain.
+    values = np.arange(-128, 128, dtype=np.int8)
+    unit, valuation = jax.jit(lambda x: ops.decompose(x, p))(
+        jnp.asarray(values)
+    )
+    self.assertEqual(unit.dtype, values.dtype)
+    self.assertEqual(valuation.dtype, values.dtype)
+    # Exact Python-int check: in int8 arithmetic 2**7 wraps to -128, so the
+    # wrong decomposition (u, v) = (1, 7) of -128 would pass.
+    u, v, x = (np.asarray(a).tolist() for a in (unit, valuation, values))
+    self.assertEqual([ui * p**vi for ui, vi in zip(u, v)], x)
+    unit, valuation = np.asarray(unit), np.asarray(valuation)
+    np.testing.assert_array_equal(valuation >= 0, True)
+    np.testing.assert_array_equal(unit[values == 0], 0)
+    np.testing.assert_array_equal(valuation[values == 0], 0)
+    np.testing.assert_array_equal(unit[values != 0] % p != 0, True)
+
+  def test_x64_enabled_preserves_explicit_int32_dtype(self):
+    with jax.enable_x64(True):
+      values = jnp.array([-(2**31), 0, 1], dtype=jnp.int32)
+      unit, valuation = jax.jit(lambda x: ops.decompose(x, 2))(values)
+      self.assertEqual(unit.dtype, values.dtype)
+      self.assertEqual(valuation.dtype, values.dtype)
+      np.testing.assert_array_equal(unit, [-1, 0, 1])
+      np.testing.assert_array_equal(valuation, [31, 0, 0])
 
 
 class BitwidthTest(parameterized.TestCase):
