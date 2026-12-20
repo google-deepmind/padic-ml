@@ -1117,6 +1117,209 @@ class TangentTest(parameterized.TestCase):
     # D(1, 3^-1) + D(2, 3^-1) cancellation and alters the slopes.
     self.assertFalse(np.allclose(v_sl.values['w'][0], v_sl.values['w'][1]))
 
+  def test_linear_memory_bound_large_feature_space(self):
+    """Enforces O(d) intermediate buffers at P=1537, C=2, B=64 (d=3,074)."""
+
+    def walk_jaxpr_memory(jaxpr_obj, min_dim, *, depth=0):
+      inner = jaxpr_obj.jaxpr if hasattr(jaxpr_obj, 'jaxpr') else jaxpr_obj
+      max_bytes = 0
+      max_shape = ()
+      quadratic_shapes = []
+      all_shapes = set()
+      nested_eqn_shapes = set()
+
+      def inspect_sub(value):
+        nonlocal max_bytes, max_shape
+        if hasattr(value, 'eqns') or hasattr(value, 'jaxpr'):
+          sub_max, sub_shape, sub_quad, sub_shapes, sub_nested = (
+              walk_jaxpr_memory(value, min_dim, depth=depth + 1)
+          )
+          if sub_max > max_bytes:
+            max_bytes, max_shape = sub_max, sub_shape
+          quadratic_shapes.extend(sub_quad)
+          all_shapes.update(sub_shapes)
+          nested_eqn_shapes.update(sub_nested)
+        elif isinstance(value, dict):
+          for item in value.values():
+            inspect_sub(item)
+        elif isinstance(value, (tuple, list)):
+          for item in value:
+            inspect_sub(item)
+
+      atoms = list(inner.invars) + list(inner.constvars) + list(inner.outvars)
+      eqn_outvars = []
+      for eqn in inner.eqns:
+        eqn_outvars.extend(eqn.outvars)
+        inspect_sub(eqn.params)
+      atoms.extend(eqn_outvars)
+      for atom in atoms:
+        aval = getattr(atom, 'aval', None)
+        shape = getattr(aval, 'shape', None)
+        dtype = getattr(aval, 'dtype', None)
+        if shape is not None and dtype is not None:
+          if jax.dtypes.issubdtype(dtype, jax.dtypes.prng_key):
+            itemsize = 8
+          else:
+            itemsize = np.dtype(dtype).itemsize
+          nbytes = math.prod(shape) * itemsize
+          if nbytes > max_bytes:
+            max_bytes, max_shape = nbytes, shape
+          all_shapes.add(shape)
+          if sum(1 for axis_len in shape if axis_len >= min_dim) >= 2 or any(
+              axis_len >= min_dim * min_dim for axis_len in shape
+          ):
+            quadratic_shapes.append(shape)
+      if depth > 0:
+        for atom in eqn_outvars:
+          shape = getattr(getattr(atom, 'aval', None), 'shape', None)
+          if shape is not None:
+            nested_eqn_shapes.add(shape)
+      return (
+          max_bytes,
+          max_shape,
+          quadratic_shapes,
+          all_shapes,
+          nested_eqn_shapes,
+      )
+
+    b_dim, c_dim, p_dim, prime = 64, 2, 1537, 3
+    int_dtype = _dtypes()[-1]
+    inputs = jnp.zeros((b_dim, p_dim), dtype=int_dtype)
+    labels = jnp.zeros((b_dim,), dtype=int_dtype)
+    w_init = pml.array(
+        jnp.zeros((p_dim, c_dim), dtype=int_dtype),
+        log_radius=jnp.full((p_dim, c_dim), -1.0, dtype=jnp.float32),
+        p=prime,
+    )
+
+    # Negative control: recursive walker catches both a nested (p_dim, p_dim)
+    # matrix and a flattened 1-D (p_dim * p_dim,) buffer inside jax.jit and
+    # lax.while_loop.
+    @jax.jit
+    def bad_quadratic(vec):
+      def body(carry):
+        mat = carry[:, None] == carry[None, :]
+        flat = mat.reshape(-1)
+        return jnp.any(flat.reshape(p_dim, p_dim), axis=1).astype(jnp.int32)
+
+      return jax.lax.while_loop(lambda c: c[0] < 0, body, vec)
+
+    bad_jaxpr = jax.make_jaxpr(bad_quadratic)(jnp.zeros((p_dim,), jnp.int32))
+    bad_bytes, _, bad_shapes, _, _ = walk_jaxpr_memory(bad_jaxpr, p_dim)
+    self.assertIn((p_dim, p_dim), bad_shapes)
+    self.assertIn((p_dim * p_dim,), bad_shapes)
+    self.assertGreaterEqual(bad_bytes, p_dim * p_dim)
+
+    rules = pml.optimizers.MovementRules(
+        domain=pml.Domain.Z_P,
+        upward_vertex=pml.optimizers.Vertex.STOP,
+    )
+    opt = pml.optimizers.sgd(
+        learning_rate=1.0,
+        key=0,
+        rules=rules,
+    )
+    opt_state = opt.init(w_init)
+
+    def loss_fn(w, x, y):
+      return pml.losses.softmax_cross_entropy(x @ w, y).mean()
+
+    def make_jitted_step():
+      @jax.jit
+      def step_fn(w, state, x, y):
+        loss, slopes = _tangent.value_and_grad(loss_fn)(w, x, y)
+        updates, next_state = opt.update(slopes, state, w)
+        next_w = pml.optimizers.apply_updates(w, updates)
+        return loss, next_w, next_state
+
+      return step_fn
+
+    # Build a fresh jitted step per trace so the second trace does not hit JAX's
+    # cached jit lowering keyed on the underlying function object.
+    step_jaxpr = jax.make_jaxpr(make_jitted_step())(
+        w_init, opt_state, inputs, labels
+    )
+    max_bytes, max_shape, quad_shapes, step_shapes, _ = walk_jaxpr_memory(
+        step_jaxpr, p_dim
+    )
+    self.assertEmpty(
+        quad_shapes,
+        f'Found quadratic tensors (>=2 axes >= {p_dim} or axis >='
+        f' {p_dim * p_dim}): {quad_shapes}',
+    )
+    self.assertLessEqual(
+        max_bytes,
+        20_000_000,
+        f'Max intermediate buffer {max_bytes} ({max_shape}) exceeded 20 MB.',
+    )
+    num_rows = b_dim * c_dim
+    self.assertIn((num_rows, 2048), step_shapes)
+
+    # Verify _grouping d-chunking (_MAX_FULL_ENTRIES = 1024) stays linear in d,
+    # stays below the 20 MB bound at d = 3074, and actually shrinks _grouping
+    # chunks from 2048 to 64:
+    with mock.patch.object(_grouping, '_MAX_FULL_ENTRIES', 1024):
+      chunked_jaxpr = jax.make_jaxpr(make_jitted_step())(
+          w_init, opt_state, inputs, labels
+      )
+      c_bytes, c_shape, c_quad, chunked_shapes, _ = walk_jaxpr_memory(
+          chunked_jaxpr, p_dim
+      )
+      self.assertEmpty(c_quad)
+      self.assertLessEqual(
+          c_bytes,
+          20_000_000,
+          f'Chunked max buffer {c_bytes} ({c_shape}) exceeded 20 MB.',
+      )
+      self.assertLess(
+          c_bytes,
+          max_bytes,
+          f'Expected chunked max buffer ({c_bytes}) < default ({max_bytes}).',
+      )
+      self.assertNotIn((num_rows, 2048), chunked_shapes)
+      self.assertIn((num_rows, 64), chunked_shapes)
+
+    # Momentum-state updates keep per-coordinate buffers: trace Adam with its
+    # defaults and with the paper setting (64 vertices, paired second moments)
+    # on zero slopes of matching (P, C) shapes.
+    num_params = p_dim * c_dim
+    zero_values = jnp.zeros((p_dim, c_dim, prime + 1), dtype=jnp.float32)
+    zero_slopes = pml.Slopes(
+        values=zero_values,
+        available=jnp.ones((p_dim, c_dim, prime + 1), dtype=jnp.bool_),
+        margins=zero_values,
+        groups=jnp.arange(num_params, dtype=jnp.int32),
+        vertex_down=jnp.zeros((p_dim, c_dim), dtype=jnp.float32),
+    )
+    for vertex_capacity, second_moment in ((1, 'scalar'), (64, 'paired')):
+      with self.subTest(
+          vertex_capacity=vertex_capacity, second_moment=second_moment
+      ):
+        adam = pml.optimizers.adam(
+            learning_rate=1.0,
+            key=0,
+            rules=rules,
+            vertex_capacity=vertex_capacity,
+            second_moment=second_moment,
+        )
+        adam_jaxpr = jax.make_jaxpr(jax.jit(adam.update))(
+            zero_slopes, adam.init(w_init), w_init
+        )
+        a_bytes, a_shape, a_quad, _, a_inner_shapes = walk_jaxpr_memory(
+            adam_jaxpr, p_dim
+        )
+        self.assertEmpty(a_quad)
+        self.assertLessEqual(
+            a_bytes,
+            20_000_000,
+            f'Adam max buffer {a_bytes} ({a_shape}) exceeded 20 MB.',
+        )
+        # Confirm the trace entered jax.jit(adam.update) and operated on the
+        # per-coordinate vertex table (the one-hot slot mask shape is absent
+        # from top-level adam.init inputs/outputs).
+        self.assertIn((num_params, vertex_capacity, 1), a_inner_shapes)
+        self.assertIn((num_params, vertex_capacity, prime), a_inner_shapes)
+
 
 def _partition(groups: jax.Array) -> tuple[tuple[int, ...], ...]:
   by_min: dict[int, list[int]] = {}
