@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "padic-ml"
 dynamic = ["version"]
-description = "JAX library for differentiable training of p-adic neural networks"
+description = "JAX library for continuous optimization of p-adic models on Berkovich space"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"

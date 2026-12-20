@@ -2,18 +2,19 @@
 
 A JAX library for continuous optimization of *p*-adic models on Berkovich space,
 implementing the methods of *Continuous Optimization for p-adic Models*
-([arXiv:2609.25501](https://arxiv.org/abs/2609.25501)).
+(NeurIPS 2026; [arXiv:2609.25501](https://arxiv.org/abs/2609.25501)).
 
-Install with `pip install padic-ml`.
+Install with `pip install padic-ml` (requires Python 3.12+).
 
 **Disclaimer:** This is not an officially supported Google product.
 
 ## Quickstart
 
 `PArray` represents arrays of closed *p*-adic disks
-$D(u \cdot p^v, p^{\log_p r})$ (points in the Berkovich tree). With no radius
+*D*(*u* · *p*<sup>*v*</sup>, *r*) (points in the Berkovich tree), storing
+`unit`, `valuation`, and `log_radius` = log<sub>*p*</sub> *r*. With no radius
 argument (`radius=0`), each disk collapses to a point in the dense subring
-$\mathbb{Z}[1/p] \subset \mathbb{Q}_p$.
+ℤ[1/*p*] ⊂ ℚ<sub>*p*</sub>.
 
 ```python
 import jax
@@ -59,15 +60,13 @@ for _ in range(24):
 
 `pml.optimizers` provides Optax-style `sgd` (with optional `momentum`) and
 `adam`. By default, `sgd(momentum=...)` and `adam` use compact bounded vertex
-memory (`vertex_capacity=1`, LRU eviction) and `adam` uses
+memory (`vertex_capacity=1`, least-recently-used (LRU) eviction) and `adam` uses
 `second_moment=pml.optimizers.SecondMoment.SCALAR` (`'scalar'`, one scalar
 second moment per coordinate).
 
 To reproduce the published paper's unbounded paired Adam settings, pass
 `vertex_capacity=64, second_moment=pml.optimizers.SecondMoment.PAIRED` (or
-`'paired'`; `--vertex_capacity=64 --second_moment=paired` on the benchmark
-runners in `examples/`, which require `absl-py` from `pip install -e ".[test]"`)
-and verify that `state.eviction_count == 0`.
+`'paired'`) and verify that `state.eviction_count == 0`.
 
 ### Global JAX settings
 
@@ -75,3 +74,30 @@ and verify that `state.eviction_count == 0`.
   `jax.config.update('jax_enable_x64', True)`
 - Disable runtime `jaxtyping` checks:
   `jaxtyping.config.update('jaxtyping_disable', True)`
+
+## Examples
+
+From a repository checkout, install with `pip install -e ".[test]"` (`absl-py`
+is required for example CLI flags) and run:
+
+- `python -m examples.regression` — 3-adic linear regression with `sgd`.
+- `python -m examples.classification` — 3-class 3-adic linear classification
+  with `losses.softmax_cross_entropy`.
+- `python -m examples.modulo` — modular arithmetic classification (mod 4 and
+  mod 9); pass `--full --vertex_capacity=64 --second_moment=paired` for the
+  paper's unbounded paired Adam table.
+- `python -m examples.quillian` — 28-head 2-adic Quillian semantic memory
+  classification over `examples/data/quillian_1680.csv`; pass
+  `--full --vertex_capacity=64 --second_moment=paired` for the paper settings.
+
+## Citation
+
+```
+@inproceedings{salazar2026padic,
+  title={Continuous Optimization for $p$-adic Models},
+  author={Julian Salazar and Dimitri Kanevsky and Matt Harvey and Pascal Getreuer and Lucas Dixon},
+  booktitle={Advances in Neural Information Processing Systems (NeurIPS)},
+  year={2026},
+  url={https://arxiv.org/abs/2609.25501},
+}
+```
