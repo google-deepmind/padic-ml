@@ -79,7 +79,11 @@ def direct_loss(
   # Where p**log_radius is +inf (the whole line, or an overflowing radius), the
   # loss is +inf rather than inf - inf = NaN.
   safe_radius = jnp.where(jnp.isposinf(radius), jnp.zeros_like(radius), radius)
-  return p**log_seminorm - safe_radius / 2
+  loss = p**log_seminorm - safe_radius / 2
+  _array.record_loss(
+      _array.DirectLossRecord(prime=residual.p, residual=residual, losses=loss)
+  )
+  return loss
 
 
 def _pow_p(x: jax.Array, p: int, temperature: float) -> jax.Array:
@@ -198,4 +202,14 @@ def softmax_cross_entropy(
   posinf_loss = jnp.where(chosen_posinf, jnp.log(posinf_count), jnp.inf)
   loss = jnp.where(chosen_neginf, jnp.inf, finite_loss)
   loss = jnp.where(any_posinf, posinf_loss, loss)
-  return _numerics.mask_nan(has_nan | ~valid_label | all_neginf, loss)
+  loss = _numerics.mask_nan(has_nan | ~valid_label | all_neginf, loss)
+  _array.record_loss(
+      _array.SoftmaxCrossEntropyRecord(
+          prime=p,
+          outputs=outputs,
+          labels=labels,
+          temperature=temperature,
+          losses=loss,
+      )
+  )
+  return loss

@@ -16,10 +16,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+import contextlib
+import contextvars
 import dataclasses
 import functools
-from typing import Any, SupportsIndex, cast
+from typing import Any, SupportsIndex, TypeVar, cast
 
 import beartype
 import jax
@@ -34,6 +36,98 @@ import sympy
 # `_array`. `jt.jaxtyped` checks annotations only when given a typechecker; a
 # bare `@jt.jaxtyped` warns at import instead.
 typed = jt.jaxtyped(typechecker=beartype.beartype)
+
+_Fn = TypeVar('_Fn', bound=Callable[..., Any])
+
+
+@dataclasses.dataclass
+class _OpRecorderState:
+  callback: Callable[
+      [str, tuple[Any, ...], dict[str, Any], PArray, jax.Array | None], None
+  ]
+  depth: int = 0
+  reduced: jax.Array | None = None
+
+
+_OP_RECORDER: contextvars.ContextVar[_OpRecorderState | None] = (
+    contextvars.ContextVar('padic_ml_op_recorder', default=None)
+)
+
+
+@contextlib.contextmanager
+def record_ops(
+    callback: Callable[
+        [str, tuple[Any, ...], dict[str, Any], PArray, jax.Array | None], None
+    ],
+) -> Iterator[None]:
+  """Activates `callback` for top-level `PArray` ops in this context."""
+  token = _OP_RECORDER.set(_OpRecorderState(callback=callback))
+  try:
+    yield
+  finally:
+    _OP_RECORDER.reset(token)
+
+
+def is_recording_top_op() -> bool:
+  """Returns whether a recorder is active and the running op is top-level.
+
+  False inside recorded ops called by another recorded op.
+  """
+  recorder = _OP_RECORDER.get()
+  return recorder is not None and recorder.depth == 1
+
+
+def record_op_reduced(reduced: jax.Array) -> None:
+  """Records a per-entry capacity-reduction mask for the active top-level op."""
+  recorder = _OP_RECORDER.get()
+  if recorder is not None and recorder.depth == 1:
+    recorder.reduced = reduced
+
+
+# Maps each `@record_op`-wrapped callable to its recorded operation name.
+RECORDED_OPS: dict[Callable[..., Any], str] = {}
+
+
+def record_op(name: str) -> Callable[[_Fn], _Fn]:
+  """Decorates a `PArray` op so an active `record_ops` context observes it.
+
+  A recorded op whose arithmetic can reduce a unit modulo p**K or overflow a
+  valuation reports the affected output entries with `record_op_reduced`;
+  `_grouping` relies on that mask.
+
+  Args:
+    name: Operation name passed to the active recorder callback.
+
+  Returns:
+    A decorator wrapping a `PArray` op for top-level observation.
+  """
+
+  def decorator(fn: _Fn) -> _Fn:
+    @functools.wraps(fn)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+      recorder = _OP_RECORDER.get()
+      if recorder is None:
+        return fn(*args, **kwargs)
+      recorder.depth += 1
+      is_top = recorder.depth == 1
+      if is_top:
+        recorder.reduced = None
+      try:
+        out = fn(*args, **kwargs)
+        if is_top:
+          reduced = recorder.reduced
+          recorder.reduced = None
+          recorder.callback(name, args, kwargs, out, reduced)
+      finally:
+        if is_top:
+          recorder.reduced = None
+        recorder.depth -= 1
+      return out
+
+    RECORDED_OPS[wrapped] = name
+    return cast(_Fn, wrapped)
+
+  return decorator
 
 
 @functools.cache
@@ -117,7 +211,7 @@ def _asarray_signed_int(
 # steps at the radii classifiers start from (2**6 = 64 in the paper), but ~1e-7
 # for float32, ~4 orders below them. float64 helps only steps smaller still,
 # at twice the memory, low GPU throughput, and software emulation on TPU.
-_LOG_RADIUS_DTYPE = jnp.dtype(jnp.float32)
+LOG_RADIUS_DTYPE = jnp.dtype(jnp.float32)
 
 
 class IntOperand:
@@ -237,6 +331,7 @@ class PArray:
       raise TypeError('iteration over a 0-d PArray')
     return (self[i] for i in range(len(self)))
 
+  @record_op('getitem')
   def __getitem__(self, index: Any) -> PArray:
     """Indexes or slices all fields together, preserving `p`.
 
@@ -450,7 +545,7 @@ def array(
   else:
     raise ValueError('Either center or (unit, valuation) must be provided.')
 
-  float_dtype = _LOG_RADIUS_DTYPE
+  float_dtype = LOG_RADIUS_DTYPE
   if log_radius is not None:
     log_r = jnp.asarray(log_radius, dtype=float_dtype)
   elif radius is not None:
@@ -512,3 +607,48 @@ def asarray(
       )
     return x
   return array(x, p=p)
+
+
+@dataclasses.dataclass(frozen=True)
+class DirectLossRecord:
+  """Recorded call to `losses.direct_loss`."""
+
+  prime: int
+  residual: PArray
+  losses: jax.Array
+
+
+@dataclasses.dataclass(frozen=True)
+class SoftmaxCrossEntropyRecord:
+  """Recorded call to `losses.softmax_cross_entropy`."""
+
+  prime: int
+  outputs: PArray
+  labels: jax.Array
+  temperature: float
+  losses: jax.Array
+
+
+LossRecord = DirectLossRecord | SoftmaxCrossEntropyRecord
+
+_LOSS_RECORDER: contextvars.ContextVar[list[LossRecord] | None] = (
+    contextvars.ContextVar('padic_ml_loss_recorder', default=None)
+)
+
+
+@contextlib.contextmanager
+def record_losses() -> Iterator[list[LossRecord]]:
+  """Records calls to `losses` functions within this context."""
+  records: list[LossRecord] = []
+  token = _LOSS_RECORDER.set(records)
+  try:
+    yield records
+  finally:
+    _LOSS_RECORDER.reset(token)
+
+
+def record_loss(record: LossRecord) -> None:
+  """Appends `record` to the active `record_losses` context, if any."""
+  records = _LOSS_RECORDER.get()
+  if records is not None:
+    records.append(record)

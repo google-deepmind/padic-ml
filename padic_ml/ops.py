@@ -160,6 +160,42 @@ def _coerce_parrays(
   return first.p, tuple(parrays)
 
 
+def _add_coerced(a: PArray, b: PArray) -> PArray:
+  """Adds two coerced PArrays with identical prime base and dtype."""
+  p = a.p
+  dtype = a.dtype
+  float_dtype = a.log_radius.dtype
+  u1, u2, v1, v2 = a.unit, b.unit, a.valuation, b.valuation
+  info = _array.pinfo(p, dtype)
+
+  combined, reduced, v_common = _numerics.add_scaled_units(u1, v1, u2, v2, p)
+  unit, v_offset = _numerics.decompose_int(combined, p)
+  # v_offset >= 0 (and v_offset == 0 when unit == 0), so v_common + v_offset
+  # can only overflow above iinfo.max.
+  valuation_overflow = v_common > jnp.iinfo(dtype).max - v_offset
+  # Canonical PArray pins valuation to 0 when the center is 0.
+  valuation = jnp.where(unit == 0, 0, v_common + v_offset)
+
+  # Reducing modulo p**K at v_common shifts the center by a multiple of
+  # p**(v_common + K), requiring radius at least p**-(v_common + K).
+  reduction_log_radius = jnp.where(
+      reduced, -(v_common.astype(float_dtype) + info.digits), -jnp.inf
+  )
+  log_radius = _numerics.one_sided_max(
+      a.log_radius, b.log_radius, reduction_log_radius
+  )
+  log_radius = _numerics.mask_nan(valuation_overflow, log_radius)
+  if _array.is_recording_top_op():
+    _array.record_op_reduced(reduced | valuation_overflow)
+  return PArray(
+      unit=unit,
+      valuation=valuation,
+      log_radius=log_radius,
+      p=p,
+  )
+
+
+@_array.record_op('add')
 @typed
 def add(
     a: jt.Shaped[PArray, '*#N'] | IntOperand['*#N'],
@@ -184,35 +220,8 @@ def add(
       target dtype is reduced modulo p**K and widens `log_radius`).
     ValueError: If neither operand is a `PArray` or if prime bases differ.
   """
-  p, (a, b) = _coerce_parrays((a, b), 'add')
-  dtype = a.dtype
-  float_dtype = a.log_radius.dtype
-  u1, u2, v1, v2 = a.unit, b.unit, a.valuation, b.valuation
-  info = _array.pinfo(p, dtype)
-
-  combined, reduced, v_common = _numerics.add_scaled_units(u1, v1, u2, v2, p)
-  unit, v_offset = _numerics.decompose_int(combined, p)
-  # v_offset >= 0 (and v_offset == 0 when unit == 0), so v_common + v_offset
-  # can only overflow above iinfo.max.
-  valuation_overflow = v_common > jnp.iinfo(dtype).max - v_offset
-  # Canonical PArray pins valuation to 0 when the center is 0.
-  valuation = jnp.where(unit == 0, 0, v_common + v_offset)
-
-  # Reducing modulo p**K at v_common shifts the center by a multiple of
-  # p**(v_common + K), requiring radius at least p**-(v_common + K).
-  reduction_log_radius = jnp.where(
-      reduced, -(v_common.astype(float_dtype) + info.digits), -jnp.inf
-  )
-  log_radius = _numerics.one_sided_max(
-      a.log_radius, b.log_radius, reduction_log_radius
-  )
-  log_radius = _numerics.mask_nan(valuation_overflow, log_radius)
-  return PArray(
-      unit=unit,
-      valuation=valuation,
-      log_radius=log_radius,
-      p=p,
-  )
+  _, (a, b) = _coerce_parrays((a, b), 'add')
+  return _add_coerced(a, b)
 
 
 def _product_log_radius_terms(
@@ -254,6 +263,7 @@ def _product_log_radius_terms(
   return c1_r2, c2_r1, r1_r2
 
 
+@_array.record_op('multiply')
 @typed
 def multiply(
     a: jt.Shaped[PArray, '*#N'] | IntOperand['*#N'],
@@ -300,6 +310,8 @@ def multiply(
       *_product_log_radius_terms(a, b), reduction_log_radius
   )
   log_radius = _numerics.mask_nan(valuation_overflow, log_radius)
+  if _array.is_recording_top_op():
+    _array.record_op_reduced(reduced | valuation_overflow)
   return PArray(
       unit=unit,
       valuation=valuation,
@@ -308,6 +320,7 @@ def multiply(
   )
 
 
+@_array.record_op('negative')
 @typed
 def negative(a: jt.Shaped[PArray, '*N']) -> jt.Shaped[PArray, '*N']:
   """Negates the center of each disk; radii are unchanged."""
@@ -316,6 +329,7 @@ def negative(a: jt.Shaped[PArray, '*N']) -> jt.Shaped[PArray, '*N']:
   )
 
 
+@_array.record_op('power')
 @typed
 def power(a: jt.Shaped[PArray, '*N'], exponent: int) -> jt.Shaped[PArray, '*N']:
   """Non-negative integer power on the Berkovich line.
@@ -362,6 +376,8 @@ def power(a: jt.Shaped[PArray, '*N'], exponent: int) -> jt.Shaped[PArray, '*N']:
         jnp.where(is_zero_term, -jnp.inf, -v_term + j * a.log_radius)
     )
   log_radius = _numerics.one_sided_max(*terms_list)
+  if exponent > 1 and _array.is_recording_top_op():
+    _array.record_op_reduced(~jnp.isneginf(center.log_radius))
 
   return PArray(
       unit=center.unit,
@@ -371,6 +387,7 @@ def power(a: jt.Shaped[PArray, '*N'], exponent: int) -> jt.Shaped[PArray, '*N']:
   )
 
 
+@_array.record_op('subtract')
 @typed
 def subtract(
     a: jt.Shaped[PArray, '*#N'] | IntOperand['*#N'],
@@ -388,7 +405,7 @@ def subtract(
   # counterpart in its dtype (in int8, -(-128) is -128), whereas a PArray unit
   # lies in [-B, B] and negates exactly.
   _, (a, b) = _coerce_parrays((a, b), 'subtract')
-  return add(a, negative(b))
+  return _add_coerced(a, negative(b))
 
 
 def _require_int(value: SupportsIndex, name: str) -> int:
@@ -468,6 +485,7 @@ def _sum_centers(x: PArray) -> PArray:
   return total
 
 
+@_array.record_op('sum')
 @typed
 def sum(  # pylint: disable=redefined-builtin
     x: jt.Shaped[PArray, '*N'],
@@ -518,6 +536,10 @@ def sum(  # pylint: disable=redefined-builtin
   log_radius = _numerics.one_sided_max(
       _numerics.one_sided_max_reduce(x.log_radius, axes), centers.log_radius
   )
+  if _array.is_recording_top_op():
+    _array.record_op_reduced(
+        ~jnp.isneginf(centers.log_radius).reshape(out_shape)
+    )
   return PArray(
       unit=centers.unit.reshape(out_shape),
       valuation=centers.valuation.reshape(out_shape),
@@ -543,6 +565,7 @@ def _matmul_centers(a: PArray, b: PArray) -> PArray:
 _MATMUL_LOG_RADIUS_CHUNK = 32
 
 
+@_array.record_op('matmul')
 @typed
 def matmul(
     a: jt.Shaped[PArray, '...'] | IntOperand['...'],
@@ -583,6 +606,7 @@ def matmul(
   batch_shape = jnp.broadcast_shapes(a_2d.shape[:-2], b_2d.shape[:-2])
   contract_size = a_2d.shape[-1]
 
+  squeeze_axes = (-2,) * (a_ndim == 1) + (-1,) * (b_ndim == 1)
   if contract_size == 0:
     out_2d_shape = batch_shape + (a_2d.shape[-2], b_2d.shape[-1])
     out_2d = _exact_zeros(out_2d_shape, a)
@@ -599,6 +623,11 @@ def matmul(
             lambda x: jnp.moveaxis(x, -2, 0)[..., None, :],
         ),
     )
+    if _array.is_recording_top_op():
+      reduced = ~jnp.isneginf(centers.log_radius)
+      if squeeze_axes:
+        reduced = jnp.squeeze(reduced, axis=squeeze_axes)
+      _array.record_op_reduced(reduced)
 
     max_log_r = centers.log_radius
     for start in range(0, contract_size, _MATMUL_LOG_RADIUS_CHUNK):
@@ -622,12 +651,12 @@ def matmul(
         p=p,
     )
 
-  squeeze_axes = (-2,) * (a_ndim == 1) + (-1,) * (b_ndim == 1)
   if squeeze_axes:
     return _map_fields(out_2d, lambda x: jnp.squeeze(x, axis=squeeze_axes))
   return out_2d
 
 
+@_array.record_op('where')
 @typed
 def where(
     cond: jt.Bool[jt.Array, '*#N'] | IntOperand['*#N'],
@@ -672,6 +701,7 @@ def _join_parrays(
   )
 
 
+@_array.record_op('concatenate')
 @typed
 def concatenate(
     arrays: Sequence[jt.Shaped[PArray, '...'] | IntOperand['...']],
@@ -703,6 +733,7 @@ def concatenate(
   )
 
 
+@_array.record_op('stack')
 @typed
 def stack(
     arrays: Sequence[jt.Shaped[PArray, '...'] | IntOperand['...']],
@@ -731,6 +762,7 @@ def stack(
   )
 
 
+@_array.record_op('reshape')
 @typed
 def reshape(
     x: jt.Shaped[PArray, '*N'],
@@ -750,6 +782,7 @@ def reshape(
   return _map_fields(x, lambda a: jnp.reshape(a, target_shape))
 
 
+@_array.record_op('transpose')
 @typed
 def transpose(
     x: jt.Shaped[PArray, '*N'],

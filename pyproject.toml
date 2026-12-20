@@ -23,17 +23,18 @@ dependencies = [
     "beartype",
     "jax",
     "jaxtyping",
+    "numpy",
     "sympy",
 ]
 
 [project.urls]
 Homepage = "https://github.com/google-deepmind/padic-ml"
+Paper = "https://arxiv.org/abs/2609.25501"
 Repository = "https://github.com/google-deepmind/padic-ml"
 
 [project.optional-dependencies]
 test = [
     "absl-py",
-    "numpy",
     "pytest",
 ]
 
@@ -42,3 +43,6 @@ packages = ["padic_ml"]
 
 [tool.setuptools.dynamic]
 version = {attr = "padic_ml.__version__"}
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
