@@ -55,7 +55,7 @@
     src="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/contrib/auto-render.min.js"
     crossorigin="anonymous"
   ></script>
-  <link rel="stylesheet" href="styles.css?v=3" />
+  <link rel="stylesheet" href="styles.css?v=4" />
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to content</a>
@@ -77,55 +77,58 @@
           <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             <path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z" />
           </svg>
+          <span class="nav-home-label">Home</span>
         </button>
 
         <span class="nav-divider" aria-hidden="true"></span>
         <span class="nav-group-label" aria-hidden="true">Walkthrough</span>
 
-        <button
-          id="tab-intro"
-          class="nav-tab"
-          role="tab"
-          type="button"
-          data-tab="intro"
-          aria-selected="false"
-          aria-controls="view-intro"
-        >
-          Intro
-        </button>
-        <button
-          id="tab-point"
-          class="nav-tab"
-          role="tab"
-          type="button"
-          data-tab="point"
-          aria-selected="false"
-          aria-controls="view-explorer"
-        >
-          Point &amp; Disk
-        </button>
-        <button
-          id="tab-regression"
-          class="nav-tab"
-          role="tab"
-          type="button"
-          data-tab="regression"
-          aria-selected="false"
-          aria-controls="view-explorer"
-        >
-          Regression
-        </button>
-        <button
-          id="tab-quillian"
-          class="nav-tab"
-          role="tab"
-          type="button"
-          data-tab="quillian"
-          aria-selected="false"
-          aria-controls="view-explorer"
-        >
-          Quillian
-        </button>
+        <div class="nav-tabs" role="presentation">
+          <button
+            id="tab-intro"
+            class="nav-tab"
+            role="tab"
+            type="button"
+            data-tab="intro"
+            aria-selected="false"
+            aria-controls="view-intro"
+          >
+            Intro
+          </button>
+          <button
+            id="tab-point"
+            class="nav-tab"
+            role="tab"
+            type="button"
+            data-tab="point"
+            aria-selected="false"
+            aria-controls="view-explorer"
+          >
+            Point &amp; Disk
+          </button>
+          <button
+            id="tab-regression"
+            class="nav-tab"
+            role="tab"
+            type="button"
+            data-tab="regression"
+            aria-selected="false"
+            aria-controls="view-explorer"
+          >
+            Regression
+          </button>
+          <button
+            id="tab-quillian"
+            class="nav-tab"
+            role="tab"
+            type="button"
+            data-tab="quillian"
+            aria-selected="false"
+            aria-controls="view-explorer"
+          >
+            Quillian
+          </button>
+        </div>
       </nav>
 
       <div class="topbar-actions">
@@ -162,11 +165,9 @@
 
           <p class="venue">
             <span class="nowrap">Google DeepMind</span>
-            <span class="venue-sep venue-sep-break" aria-hidden="true">&middot;</span>
-            <span class="nowrap">NeurIPS 2026</span>
-            <span class="venue-sep venue-sep-break" aria-hidden="true">&middot;</span>
+            <span class="venue-sep" aria-hidden="true">&middot;</span>
             <span class="nowrap">
-              <a id="link-neurips" class="venue-link" href="https://neurips.cc/virtual/2026/poster/149111">Poster: Tue Dec. 8, 10:00&ndash;13:00</a>
+              <a id="link-neurips" class="venue-link" href="https://neurips.cc/virtual/2026/poster/149111">NeurIPS 2026</a>
             </span>
           </p>
 
@@ -231,6 +232,13 @@
               </span>
             </figcaption>
           </figure>
+
+          <div class="home-cta">
+            <button id="home-walkthrough-btn" class="btn btn-primary" type="button">
+              Interactive walkthrough &rarr;
+            </button>
+            <p class="home-cta-hint">Intro &middot; Point &amp; Disk &middot; Regression &middot; Quillian</p>
+          </div>
         </div>
       </section>
 
@@ -309,6 +317,6 @@
     <div id="glossary-body" class="drawer-body"></div>
   </aside>
 
-  <script src="app.js?v=3" defer></script>
+  <script src="app.js?v=4" defer></script>
 </body>
 </html>

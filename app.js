@@ -1794,7 +1794,11 @@
 
   async function render() {
     document.querySelectorAll('.nav-tab').forEach((t) => {
-      t.setAttribute('aria-selected', String(t.dataset.tab === state.tab));
+      const active = t.dataset.tab === state.tab;
+      t.setAttribute('aria-selected', String(active));
+      if (active && t.scrollIntoView) {
+        t.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+      }
     });
 
     const viewHome = document.getElementById('view-home');
@@ -1968,6 +1972,11 @@
     document.querySelectorAll('.nav-tab').forEach((tab) => {
       tab.addEventListener('click', () => switchTab(tab.dataset.tab));
     });
+
+    const homeWalkthroughBtn = document.getElementById('home-walkthrough-btn');
+    if (homeWalkthroughBtn) {
+      homeWalkthroughBtn.addEventListener('click', () => switchTab('intro'));
+    }
 
     document.getElementById('prev-stage-btn').addEventListener('click', () => {
       const i = WALKTHROUGH_STEPS.findIndex((s) => s.id === state.tab);
